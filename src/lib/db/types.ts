@@ -1,0 +1,154 @@
+import type {
+  ApprovalStatus,
+  Driver,
+  DriverWithDistance,
+  Ride,
+  RideStatus,
+  RideWithDriver,
+  SystemSettings,
+  WalletTransaction,
+  WalletTxType,
+  WhatsAppLog,
+} from "../types";
+
+export interface DutyToggleResult {
+  ok: boolean;
+  reason?: "NOT_FOUND" | "NOT_APPROVED" | "INSUFFICIENT_BALANCE";
+  deductedPoints: number;
+  alreadyDeductedToday: boolean;
+  requiredPoints?: number;
+  driver: Driver | null;
+}
+
+export interface AcceptRideResult {
+  ok: boolean;
+  reason?:
+    | "RIDE_NOT_FOUND"
+    | "DRIVER_NOT_FOUND"
+    | "DRIVER_NOT_ELIGIBLE"
+    | "ALREADY_TAKEN"
+    | "RIDE_CANCELLED"
+    | "RIDE_COMPLETED";
+  ride: RideWithDriver | null;
+  driver: Driver | null;
+}
+
+export interface CreateDriverInput {
+  id?: string;
+  name: string;
+  phone: string;
+  auto_number: string;
+  license_url?: string;
+  rc_url?: string;
+  approval_status?: ApprovalStatus;
+  duty_status?: "ON_DUTY" | "OFF_DUTY";
+  wallet_points?: number;
+  last_deduction_date?: string | null;
+  current_lat?: number | null;
+  current_lng?: number | null;
+}
+
+export interface CreateRideInput {
+  customer_name: string;
+  customer_phone: string;
+  pickup_address: string;
+  pickup_lat: number;
+  pickup_lng: number;
+  drop_address: string;
+  drop_lat: number;
+  drop_lng: number;
+  distance_km: number;
+  estimated_fare: number;
+  notified_driver_ids?: string[];
+}
+
+export interface DatabaseAdapter {
+  init(): Promise<void>;
+  getSettings(): Promise<SystemSettings>;
+  updateSettings(
+    patch: Partial<
+      Pick<
+        SystemSettings,
+        | "search_radius_km"
+        | "daily_deduction_cost"
+        | "base_fare"
+        | "per_km_fare"
+        | "whatsapp_alerts_enabled"
+      >
+    >
+  ): Promise<SystemSettings>;
+
+  listDrivers(): Promise<Driver[]>;
+  getDriverById(id: string): Promise<Driver | null>;
+  getDriverByPhone(phone: string): Promise<Driver | null>;
+  createDriver(input: CreateDriverInput): Promise<Driver>;
+  updateDriverApproval(
+    id: string,
+    status: ApprovalStatus
+  ): Promise<Driver | null>;
+  updateDriverDocuments(
+    id: string,
+    licenseUrl: string,
+    rcUrl: string
+  ): Promise<Driver | null>;
+  updateDriverLocation(
+    id: string,
+    lat: number,
+    lng: number,
+    fcmToken?: string | null
+  ): Promise<Driver | null>;
+
+  goOnDutyWithDailyDeductionAtomic(
+    driverId: string,
+    todayIST: string,
+    dailyCost: number
+  ): Promise<DutyToggleResult>;
+  goOffDuty(driverId: string): Promise<Driver | null>;
+
+  adjustDriverWalletAtomic(
+    driverId: string,
+    pointsChange: number,
+    type: WalletTxType,
+    note: string
+  ): Promise<{ driver: Driver; transaction: WalletTransaction }>;
+  listWalletTransactions(
+    driverId?: string,
+    limit?: number
+  ): Promise<WalletTransaction[]>;
+
+  findEligibleNearbyDrivers(
+    pickupLat: number,
+    pickupLng: number,
+    radiusKm: number,
+    dailyCost: number,
+    todayIST: string,
+    excludeDriverIds?: string[]
+  ): Promise<DriverWithDistance[]>;
+
+  createRide(input: CreateRideInput): Promise<RideWithDriver>;
+  getRideById(id: string): Promise<RideWithDriver | null>;
+  listRides(status?: RideStatus, limit?: number): Promise<RideWithDriver[]>;
+  updateRideNotifiedDrivers(
+    rideId: string,
+    driverIds: string[]
+  ): Promise<RideWithDriver | null>;
+  acceptRideAtomic(rideId: string, driverId: string): Promise<AcceptRideResult>;
+  cancelRide(rideId: string): Promise<RideWithDriver | null>;
+  reopenRideSearch(
+    rideId: string,
+    excludeDriverId: string | null,
+    notifiedDriverIds: string[]
+  ): Promise<RideWithDriver | null>;
+  completeRide(rideId: string): Promise<RideWithDriver | null>;
+
+  insertWhatsAppLog(entry: {
+    direction: "OUTBOUND" | "INBOUND";
+    recipient_phone: string;
+    message_type: string;
+    content: string;
+    payload_json?: Record<string, unknown>;
+  }): Promise<WhatsAppLog>;
+  listWhatsAppLogs(limit?: number): Promise<WhatsAppLog[]>;
+
+  countDrivers(): Promise<number>;
+}
