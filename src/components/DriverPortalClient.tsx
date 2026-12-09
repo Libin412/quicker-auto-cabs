@@ -8,7 +8,10 @@ import {
   CheckCircle2,
   Coins,
   ExternalLink,
+  KeyRound,
   Loader2,
+  Lock,
+  LogOut,
   MapPin,
   Navigation,
   Phone,
@@ -19,20 +22,31 @@ import {
   VolumeX,
 } from "lucide-react";
 import { getTodayIST, googleMapsPinLink } from "@/lib/geo";
+import { STAND_PRESETS } from "@/lib/stands";
 import type { Driver, RideWithDriver } from "@/lib/types";
 
 interface DriverPortalClientProps {
-  initialDrivers: Driver[];
+  initialDriver: Driver | null;
 }
 
 export default function DriverPortalClient({
-  initialDrivers,
+  initialDriver,
 }: DriverPortalClientProps) {
-  const [drivers, setDrivers] = useState<Driver[]>(initialDrivers);
-  const [selectedDriverId, setSelectedDriverId] = useState<string>(
-    initialDrivers[0]?.id || ""
-  );
-  const [phoneLogin, setPhoneLogin] = useState("");
+  const [driver, setDriver] = useState<Driver | null>(initialDriver);
+
+  // Login form state
+  const [loginPhone, setLoginPhone] = useState("");
+  const [loginPin, setLoginPin] = useState("");
+
+  // Onboarding form state
+  const [showRegister, setShowRegister] = useState(false);
+  const [regName, setRegName] = useState("");
+  const [regPhone, setRegPhone] = useState("");
+  const [regAuto, setRegAuto] = useState("");
+  const [regPin, setRegPin] = useState("");
+  const [regDl, setRegDl] = useState("");
+  const [regRc, setRegRc] = useState("");
+
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [notifPermission, setNotifPermission] = useState<string>("default");
   const [wakeLockActive, setWakeLockActive] = useState(false);
@@ -49,19 +63,8 @@ export default function DriverPortalClient({
   } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Onboarding form
-  const [showRegister, setShowRegister] = useState(false);
-  const [regName, setRegName] = useState("");
-  const [regPhone, setRegPhone] = useState("");
-  const [regAuto, setRegAuto] = useState("");
-  const [regDl, setRegDl] = useState("");
-  const [regRc, setRegRc] = useState("");
-
   const audioCtxRef = useRef<AudioContext | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
-
-  const selectedDriver =
-    drivers.find((d) => d.id === selectedDriverId) || null;
 
   useEffect(() => {
     if (typeof window !== "undefined" && "Notification" in window) {
@@ -108,7 +111,7 @@ export default function DriverPortalClient({
     }
   }, []);
 
-  // Repeat loud siren every 3s while an incoming ride alert is waiting (until accepted/muted/taken)
+  // Repeat loud siren every 3s while an incoming ride alert is waiting
   useEffect(() => {
     if (!pendingRideAlert || ringMuted) return;
     const timer = setInterval(() => {
@@ -116,6 +119,13 @@ export default function DriverPortalClient({
     }, 3000);
     return () => clearInterval(timer);
   }, [pendingRideAlert, ringMuted, playLoudAlertSound]);
+
+  // Auto-scroll to top immediately when a new ride alert pops in
+  useEffect(() => {
+    if (pendingRideAlert && typeof window !== "undefined") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, [pendingRideAlert?.ride.id]);
 
   const enableAlerts = async () => {
     setAudioEnabled(true);
@@ -143,30 +153,32 @@ export default function DriverPortalClient({
     });
   };
 
-  const refreshDriversAndActiveRide = useCallback(async () => {
+  const driverId = driver?.id || "";
+
+  const refreshDriverAndActiveRide = useCallback(async () => {
+    if (!driverId) return;
     try {
-      const [dRes, rRes] = await Promise.all([
-        fetch("/api/drivers", { cache: "no-store" }),
+      const [authRes, rRes] = await Promise.all([
+        fetch("/api/driver/auth", { cache: "no-store" }),
         fetch("/api/rides?limit=25", { cache: "no-store" }),
       ]);
-      if (dRes.ok) {
-        const dData = await dRes.json();
-        setDrivers(dData.drivers || []);
+      if (authRes.ok) {
+        const authData = await authRes.json();
+        if (authData.driver) {
+          setDriver(authData.driver);
+        }
       }
       if (rRes.ok) {
         const rData = await rRes.json();
         const allRides: RideWithDriver[] = rData.rides || [];
         const mine = allRides.find(
-          (r) =>
-            r.assigned_driver_id === selectedDriverId &&
-            r.status === "ACCEPTED"
+          (r) => r.assigned_driver_id === driverId && r.status === "ACCEPTED"
         );
         setActiveRide(mine || null);
 
         const searchingForMe = allRides.find(
           (r) =>
-            r.status === "SEARCHING" &&
-            r.notified_driver_ids.includes(selectedDriverId)
+            r.status === "SEARCHING" && r.notified_driver_ids.includes(driverId)
         );
         if (searchingForMe && !mine) {
           setPendingRideAlert((prev) =>
@@ -179,27 +191,23 @@ export default function DriverPortalClient({
         }
       }
     } catch {
-      // ignore
+      // ignore transient network error
     }
-  }, [selectedDriverId]);
+  }, [driverId]);
 
   useEffect(() => {
-    if (!selectedDriverId) return;
-    refreshDriversAndActiveRide();
+    if (!driverId) return;
+    refreshDriverAndActiveRide();
 
-    const es = new EventSource(
-      `/api/events/stream?role=driver&driverId=${encodeURIComponent(
-        selectedDriverId
-      )}`
-    );
+    const es = new EventSource("/api/events/stream?role=driver");
 
     es.addEventListener("driver:updated", (e: MessageEvent) => {
       try {
         const evt = JSON.parse(e.data);
         const updated: Driver = evt.data;
-        setDrivers((prev) =>
-          prev.map((d) => (d.id === updated.id ? updated : d))
-        );
+        if (updated?.id === driverId) {
+          setDriver(updated);
+        }
       } catch {
         // ignore
       }
@@ -209,7 +217,7 @@ export default function DriverPortalClient({
       try {
         const evt = JSON.parse(e.data);
         const ride: RideWithDriver = evt.data?.ride;
-        const dist = evt.data?.driverDistances?.[selectedDriverId];
+        const dist = evt.data?.driverDistances?.[driverId];
         if (!ride) return;
         setRingMuted(false);
         setPendingRideAlert({ ride, distanceKm: dist });
@@ -252,13 +260,25 @@ export default function DriverPortalClient({
       try {
         const evt = JSON.parse(e.data);
         const ride: RideWithDriver = evt.data;
-        if (ride.assigned_driver_id === selectedDriverId) {
+        if (ride.assigned_driver_id === driverId) {
           setPendingRideAlert(null);
           setActiveRide(ride);
         } else {
           setPendingRideAlert((prev) =>
             prev?.ride.id === ride.id ? null : prev
           );
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("ride:driver_arrived", (e: MessageEvent) => {
+      try {
+        const evt = JSON.parse(e.data);
+        const ride: RideWithDriver = evt.data;
+        if (ride.assigned_driver_id === driverId) {
+          setActiveRide(ride);
         }
       } catch {
         // ignore
@@ -282,28 +302,116 @@ export default function DriverPortalClient({
       }
     });
 
+    // Lightweight 5s poll fallback in case proxy buffers SSE
+    const poll = setInterval(() => {
+      refreshDriverAndActiveRide();
+    }, 5000);
+
     return () => {
       es.close();
+      clearInterval(poll);
     };
-  }, [selectedDriverId, playLoudAlertSound, refreshDriversAndActiveRide]);
+  }, [driverId, playLoudAlertSound, refreshDriverAndActiveRide]);
 
-  const handleDutyToggle = async () => {
-    if (!selectedDriver) return;
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
     setBusy(true);
     setStatusBanner(null);
-    const action = selectedDriver.duty_status === "ON_DUTY" ? "OFF" : "ON";
+    try {
+      const res = await fetch("/api/driver/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: loginPhone.trim(),
+          pin: loginPin.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusBanner({
+          type: "error",
+          text: data.error || "Login failed. Check your phone number and PIN.",
+        });
+        return;
+      }
+      setDriver(data.driver);
+      setLoginPin("");
+      setStatusBanner({
+        type: "success",
+        text: `Signed in securely as ${data.driver.name}`,
+      });
+    } catch {
+      setStatusBanner({ type: "error", text: "Network error during login" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch("/api/driver/auth", { method: "DELETE" });
+    setDriver(null);
+    setPendingRideAlert(null);
+    setActiveRide(null);
+    setStatusBanner(null);
+  };
+
+  const handleRegisterDriver = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await fetch("/api/drivers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: regName,
+          phone: regPhone,
+          auto_number: regAuto,
+          pin: regPin,
+          license_url: regDl,
+          rc_url: regRc,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusBanner({
+          type: "error",
+          text: data.error || "Registration failed",
+        });
+        return;
+      }
+      setDriver(data.driver);
+      setShowRegister(false);
+      setRegName("");
+      setRegPhone("");
+      setRegAuto("");
+      setRegPin("");
+      setRegDl("");
+      setRegRc("");
+      setStatusBanner({
+        type: "info",
+        text: "Registration submitted! Status is PENDING until Admin approves your DL & RC.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDutyToggle = async () => {
+    if (!driver) return;
+    setBusy(true);
+    setStatusBanner(null);
+    const action = driver.duty_status === "ON_DUTY" ? "OFF" : "ON";
 
     try {
-      const res = await fetch(`/api/drivers/${selectedDriver.id}/duty`, {
+      const res = await fetch(`/api/drivers/${driver.id}/duty`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
       const data = await res.json();
       if (data.driver) {
-        setDrivers((prev) =>
-          prev.map((d) => (d.id === data.driver.id ? data.driver : d))
-        );
+        setDriver(data.driver);
       }
       setStatusBanner({
         type: res.ok ? "success" : "error",
@@ -317,13 +425,13 @@ export default function DriverPortalClient({
   };
 
   const handleAcceptRide = async (rideId: string) => {
-    if (!selectedDriver) return;
+    if (!driver) return;
     setBusy(true);
     try {
       const res = await fetch(`/api/rides/${rideId}/accept`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ driverId: selectedDriver.id }),
+        body: JSON.stringify({ driverId: driver.id }),
       });
       const data = await res.json();
       if (res.ok && data.ride) {
@@ -341,6 +449,26 @@ export default function DriverPortalClient({
             data.reason === "ALREADY_TAKEN"
               ? "⚠️ Ride already taken by another driver."
               : data.error || "Could not accept ride.",
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDriverArrived = async () => {
+    if (!activeRide) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/rides/${activeRide.id}/arrived`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (res.ok && data.ride) {
+        setActiveRide(data.ride);
+        setStatusBanner({
+          type: "success",
+          text: "📍 Customer notified that your auto has arrived at pickup!",
         });
       }
     } finally {
@@ -368,10 +496,10 @@ export default function DriverPortalClient({
   };
 
   const handleUpdateGps = () => {
-    if (!selectedDriver || !("geolocation" in navigator)) return;
+    if (!driver || !("geolocation" in navigator)) return;
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        const res = await fetch(`/api/drivers/${selectedDriver.id}`, {
+        const res = await fetch(`/api/drivers/${driver.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -381,9 +509,7 @@ export default function DriverPortalClient({
         });
         const data = await res.json();
         if (res.ok && data.driver) {
-          setDrivers((prev) =>
-            prev.map((d) => (d.id === data.driver.id ? data.driver : d))
-          );
+          setDriver(data.driver);
           setStatusBanner({
             type: "success",
             text: `📍 GPS updated (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`,
@@ -404,81 +530,19 @@ export default function DriverPortalClient({
     lat: number,
     lng: number
   ) => {
-    if (!selectedDriver) return;
-    const res = await fetch(`/api/drivers/${selectedDriver.id}`, {
+    if (!driver) return;
+    const res = await fetch(`/api/drivers/${driver.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ current_lat: lat, current_lng: lng }),
     });
     const data = await res.json();
     if (res.ok && data.driver) {
-      setDrivers((prev) =>
-        prev.map((d) => (d.id === data.driver.id ? data.driver : d))
-      );
+      setDriver(data.driver);
       setStatusBanner({
         type: "success",
         text: `📍 Stand updated to ${label} (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
       });
-    }
-  };
-
-  const handlePhoneLookup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await fetch(
-      `/api/drivers?phone=${encodeURIComponent(phoneLogin.trim())}`
-    );
-    if (res.ok) {
-      const data = await res.json();
-      setSelectedDriverId(data.driver.id);
-      setStatusBanner({
-        type: "success",
-        text: `Signed in as ${data.driver.name}`,
-      });
-    } else {
-      setStatusBanner({
-        type: "error",
-        text: "Phone not found. Register below or pick a seeded driver.",
-      });
-    }
-  };
-
-  const handleRegisterDriver = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await fetch("/api/drivers", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: regName,
-          phone: regPhone,
-          auto_number: regAuto,
-          license_url: regDl,
-          rc_url: regRc,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setStatusBanner({
-          type: "error",
-          text: data.error || "Registration failed",
-        });
-        return;
-      }
-      setDrivers((prev) => [...prev, data.driver]);
-      setSelectedDriverId(data.driver.id);
-      setShowRegister(false);
-      setRegName("");
-      setRegPhone("");
-      setRegAuto("");
-      setRegDl("");
-      setRegRc("");
-      setStatusBanner({
-        type: "info",
-        text: "Registration submitted! Status is PENDING until Admin approves your DL & RC.",
-      });
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -495,11 +559,23 @@ export default function DriverPortalClient({
                 Driver Portal (₹0 Alert Mode)
               </h1>
               <p className="text-[11px] text-slate-400">
-                Live Web Audio Siren + Browser Push • No SMS/WhatsApp Cost
+                {driver
+                  ? `${driver.name} • ${driver.auto_number}`
+                  : "Verified Driver Sign-In"}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 text-xs font-semibold">
+            {driver && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1 rounded-lg bg-red-600/80 px-2.5 py-1.5 text-white hover:bg-red-600"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Log Out
+              </button>
+            )}
             <Link
               href="/"
               className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
@@ -517,261 +593,170 @@ export default function DriverPortalClient({
       </header>
 
       <main className="mx-auto max-w-xl space-y-4 px-4 pt-4">
-        {/* Driver Selector / Quick Phone Sign-In */}
-        <section className="rounded-2xl border border-slate-800 bg-slate-800/70 p-4">
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-xs font-bold uppercase tracking-wide text-slate-400">
-              Active Driver Profile
-            </label>
-            <button
-              type="button"
-              onClick={() => setShowRegister((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-700 px-2.5 py-1 text-xs font-semibold text-yellow-300 hover:bg-slate-600"
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              {showRegister ? "Close Form" : "New Driver"}
-            </button>
-          </div>
-
-          <select
-            value={selectedDriverId}
-            onChange={(e) => {
-              setSelectedDriverId(e.target.value);
-              setStatusBanner(null);
-            }}
-            className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm font-semibold text-white"
-          >
-            {drivers.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name} ({d.auto_number}) — {d.approval_status} •{" "}
-                {d.wallet_points} pts
-              </option>
-            ))}
-          </select>
-
-          <form onSubmit={handlePhoneLookup} className="mt-2.5 flex gap-2">
-            <input
-              type="tel"
-              value={phoneLogin}
-              onChange={(e) => setPhoneLogin(e.target.value)}
-              placeholder="Or enter registered 10-digit phone"
-              className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500"
-            />
-            <button
-              type="submit"
-              className="rounded-xl bg-slate-700 px-3 py-2 text-xs font-bold text-white hover:bg-slate-600"
-            >
-              Switch
-            </button>
-          </form>
-
-          {showRegister && (
+        {/* LOGGED-OUT VIEW: Secure Driver Sign-In + Self-Registration */}
+        {!driver ? (
+          <section className="space-y-4">
             <form
-              onSubmit={handleRegisterDriver}
-              className="mt-4 space-y-2.5 border-t border-slate-700 pt-4 text-xs"
+              onSubmit={handleLogin}
+              className="rounded-2xl border border-slate-800 bg-slate-800/80 p-5 shadow-xl"
             >
-              <p className="font-bold text-yellow-300">
-                Driver Self-Onboarding (Requires Admin Approval)
-              </p>
-              <input
-                required
-                value={regName}
-                onChange={(e) => setRegName(e.target.value)}
-                placeholder="Full Name"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  required
-                  value={regPhone}
-                  onChange={(e) => setRegPhone(e.target.value)}
-                  placeholder="10-digit WhatsApp No"
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                />
-                <input
-                  required
-                  value={regAuto}
-                  onChange={(e) => setRegAuto(e.target.value)}
-                  placeholder="Auto No (KL-70-B-1234)"
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-                />
-              </div>
-              <input
-                value={regDl}
-                onChange={(e) => setRegDl(e.target.value)}
-                placeholder="Driving License URL (optional)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-              />
-              <input
-                value={regRc}
-                onChange={(e) => setRegRc(e.target.value)}
-                placeholder="RC Book URL (optional)"
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
-              />
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full rounded-xl bg-autoYellow-400 py-2.5 font-bold text-slate-950"
-              >
-                Submit for Verification
-              </button>
-            </form>
-          )}
-        </section>
-
-        {statusBanner && (
-          <div
-            className={`rounded-xl border px-4 py-3 text-xs font-semibold ${
-              statusBanner.type === "success"
-                ? "border-green-500/40 bg-green-950/60 text-green-200"
-                : statusBanner.type === "warning"
-                ? "border-amber-500/40 bg-amber-950/60 text-amber-200"
-                : statusBanner.type === "error"
-                ? "border-red-500/40 bg-red-950/60 text-red-200"
-                : "border-blue-500/40 bg-blue-950/60 text-blue-200"
-            }`}
-          >
-            {statusBanner.text}
-          </div>
-        )}
-
-        {selectedDriver && (
-          <>
-            {/* Wallet & Daily Pass Status Card */}
-            <section className="rounded-2xl border border-slate-800 bg-slate-800/80 p-4">
-              <div className="flex items-start justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-autoYellow-400 text-slate-950">
+                  <Lock className="h-5 w-5" />
+                </div>
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-extrabold">
-                      {selectedDriver.name}
-                    </h2>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                        selectedDriver.approval_status === "APPROVED"
-                          ? "bg-green-500/20 text-green-300"
-                          : selectedDriver.approval_status === "PENDING"
-                          ? "bg-amber-500/20 text-amber-300"
-                          : "bg-red-500/20 text-red-300"
-                      }`}
-                    >
-                      {selectedDriver.approval_status}
-                    </span>
-                  </div>
+                  <h2 className="text-base font-extrabold text-white">
+                    Driver Login
+                  </h2>
                   <p className="text-xs text-slate-400">
-                    {selectedDriver.auto_number} • +{selectedDriver.phone}
+                    Enter your registered phone &amp; 4-digit secret PIN
                   </p>
                 </div>
+              </div>
 
-                <div className="rounded-xl bg-slate-900 px-3 py-2 text-right">
-                  <div className="flex items-center justify-end gap-1 text-[11px] text-slate-400">
-                    <Coins className="h-3.5 w-3.5 text-autoYellow-400" />
-                    Wallet (1 Pt = ₹1)
-                  </div>
-                  <div className="text-xl font-black text-autoYellow-400">
-                    {selectedDriver.wallet_points} pts
-                  </div>
+              <div className="mt-4 space-y-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-300">
+                    Registered Mobile Number
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    value={loginPhone}
+                    onChange={(e) => setLoginPhone(e.target.value)}
+                    placeholder="10-digit mobile (e.g. 9845011101)"
+                    className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white placeholder-slate-500 focus:border-autoYellow-400 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-300">
+                    4-Digit Secret PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    required
+                    maxLength={6}
+                    value={loginPin}
+                    onChange={(e) => setLoginPin(e.target.value)}
+                    placeholder="•••• (Ask Admin if you don't have a PIN yet)"
+                    className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm tracking-widest text-white placeholder-slate-500 focus:border-autoYellow-400 focus:outline-none"
+                  />
                 </div>
               </div>
 
-              <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-900/70 px-3 py-2 text-xs">
-                <span className="text-slate-300">Daily Pass ({todayIST}):</span>
-                {selectedDriver.last_deduction_date === todayIST ? (
-                  <span className="font-bold text-green-400">
-                    ✓ Active Today (₹0 extra per ride)
-                  </span>
-                ) : (
-                  <span className="font-semibold text-amber-300">
-                    15 pts deducted on first On-Duty
-                  </span>
-                )}
-              </div>
-
-              {selectedDriver.approval_status !== "APPROVED" && (
-                <div className="mt-3 flex items-center gap-2 rounded-xl bg-red-950/60 p-3 text-xs text-red-200">
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-red-400" />
-                  <span>
-                    Verification is {selectedDriver.approval_status}. Admin must
-                    approve your DL &amp; RC before you can go On-Duty.
-                  </span>
+              {statusBanner && (
+                <div
+                  className={`mt-3 rounded-xl border px-3 py-2.5 text-xs font-semibold ${
+                    statusBanner.type === "error"
+                      ? "border-red-500/40 bg-red-950/60 text-red-200"
+                      : "border-blue-500/40 bg-blue-950/60 text-blue-200"
+                  }`}
+                >
+                  {statusBanner.text}
                 </div>
               )}
 
-              {/* Big Go On-Duty / Off-Duty Toggle */}
               <button
-                type="button"
-                disabled={
-                  busy || selectedDriver.approval_status !== "APPROVED"
-                }
-                onClick={handleDutyToggle}
-                className={`mt-4 flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-base font-black shadow-lg transition disabled:opacity-50 ${
-                  selectedDriver.duty_status === "ON_DUTY"
-                    ? "bg-green-600 text-white hover:bg-green-700"
-                    : "bg-autoYellow-400 text-slate-950 hover:bg-autoYellow-500"
-                }`}
+                type="submit"
+                disabled={busy}
+                className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-autoYellow-400 py-3 text-sm font-black text-slate-950 hover:bg-autoYellow-500 disabled:opacity-50"
               >
                 {busy ? (
-                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Power className="h-5 w-5" />
+                  <KeyRound className="h-4 w-4" />
                 )}
-                {selectedDriver.duty_status === "ON_DUTY"
-                  ? "🟢 ON-DUTY (Tap to Go Off-Duty)"
-                  : "🔴 OFF-DUTY (Tap to Go On-Duty)"}
+                Log In to My Driver Account
               </button>
 
-              {/* Audio Alert & GPS Row */}
-              <div className="mt-3 grid grid-cols-2 gap-2">
+              <div className="mt-4 border-t border-slate-700 pt-3 text-center">
                 <button
                   type="button"
-                  onClick={enableAlerts}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold ${
-                    audioEnabled
-                      ? "border-green-500/40 bg-green-950/40 text-green-300"
-                      : "border-yellow-500/40 bg-yellow-500/10 text-yellow-300"
-                  }`}
+                  onClick={() => setShowRegister((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-yellow-300 hover:underline"
                 >
-                  <Volume2 className="h-4 w-4" />
-                  {audioEnabled
-                    ? `Audio Ready (${notifPermission}${wakeLockActive ? " • Awake" : ""})`
-                    : "Enable Audio & Push"}
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {showRegister
+                    ? "Hide Registration Form"
+                    : "New Driver? Register Your Auto Here"}
                 </button>
+              </div>
+            </form>
+
+            {showRegister && (
+              <form
+                onSubmit={handleRegisterDriver}
+                className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-800/70 p-4 text-xs"
+              >
+                <p className="font-bold text-yellow-300">
+                  Driver Self-Onboarding (Requires Admin Approval)
+                </p>
+                <input
+                  required
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  placeholder="Full Name"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    required
+                    type="tel"
+                    value={regPhone}
+                    onChange={(e) => setRegPhone(e.target.value)}
+                    placeholder="10-digit WhatsApp No"
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                  />
+                  <input
+                    required
+                    value={regAuto}
+                    onChange={(e) => setRegAuto(e.target.value)}
+                    placeholder="Auto No (KL-70-B-1234)"
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                  />
+                </div>
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  pattern="\d{4,6}"
+                  maxLength={6}
+                  value={regPin}
+                  onChange={(e) => setRegPin(e.target.value)}
+                  placeholder="Create 4-digit Secret PIN (keep private!)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                />
+                <input
+                  value={regDl}
+                  onChange={(e) => setRegDl(e.target.value)}
+                  placeholder="Driving License URL (optional)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                />
+                <input
+                  value={regRc}
+                  onChange={(e) => setRegRc(e.target.value)}
+                  placeholder="RC Book URL (optional)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                />
                 <button
-                  type="button"
-                  onClick={handleUpdateGps}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-bold text-slate-200 hover:bg-slate-800"
+                  type="submit"
+                  disabled={busy}
+                  className="w-full rounded-xl bg-autoYellow-400 py-2.5 font-bold text-slate-950"
                 >
-                  <MapPin className="h-4 w-4 text-green-400" />
-                  Update Live GPS
+                  Submit for Verification
                 </button>
-              </div>
-
-              {/* Quick Kozhinjampara Stand Presets */}
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {[
-                  { label: "Kozhinjampara Stand", lat: 10.7402, lng: 76.8346 },
-                  { label: "Nattukal", lat: 10.7383, lng: 76.8169 },
-                  { label: "Athikode", lat: 10.7518, lng: 76.8176 },
-                  { label: "Athani Hospital", lat: 10.7458, lng: 76.8148 },
-                ].map((st) => (
-                  <button
-                    key={st.label}
-                    type="button"
-                    onClick={() =>
-                      handleSetStandLocation(st.label, st.lat, st.lng)
-                    }
-                    className="rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1 text-[10px] font-semibold text-slate-300 hover:border-autoYellow-400 hover:text-autoYellow-400"
-                  >
-                    📍 {st.label}
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            {/* Incoming Ride Alert Card (Loud Alarm) */}
+              </form>
+            )}
+          </section>
+        ) : (
+          /* LOGGED-IN VIEW: URGENT ALERTS & ACTIVE RIDE ALWAYS AT TOP */
+          <>
+            {/* 1. TOPMOST: Incoming Ride Alert Card (Zero Scrolling Needed!) */}
             {pendingRideAlert && (
-              <section className="animate-pulse rounded-2xl border-2 border-autoYellow-400 bg-slate-950 p-5 shadow-2xl">
+              <section className="rounded-2xl border-2 border-autoYellow-400 bg-slate-950 p-5 shadow-2xl ring-4 ring-yellow-400/20">
                 <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-autoYellow-400 px-3 py-1 text-xs font-black text-slate-950">
+                  <span className="inline-flex animate-pulse items-center gap-1.5 rounded-full bg-autoYellow-400 px-3 py-1 text-xs font-black text-slate-950">
                     <Bell className="h-3.5 w-3.5" />
                     NEW RIDE REQUEST
                   </span>
@@ -801,7 +786,8 @@ export default function DriverPortalClient({
                   </div>
                   <div className="flex items-center justify-between rounded-xl bg-slate-900 px-3 py-2 text-xs text-slate-300">
                     <span>
-                      Trip: <strong>{pendingRideAlert.ride.distance_km} km</strong>
+                      Trip:{" "}
+                      <strong>{pendingRideAlert.ride.distance_km} km</strong>
                     </span>
                     {pendingRideAlert.distanceKm != null && (
                       <span>
@@ -841,13 +827,13 @@ export default function DriverPortalClient({
                     className="flex flex-1 items-center justify-center gap-2 rounded-2xl bg-green-500 py-4 text-lg font-black text-slate-950 shadow-lg hover:bg-green-400"
                   >
                     <CheckCircle2 className="h-6 w-6" />
-                    ✅ ACCEPT RIDE NOW
+                    ACCEPT RIDE NOW
                   </button>
                 </div>
               </section>
             )}
 
-            {/* Active Assigned Ride Card */}
+            {/* 2. TOPMOST: Active Assigned Ride Card (Customer Phone Hidden for Safety) */}
             {activeRide && (
               <section className="rounded-2xl border-2 border-green-500 bg-slate-950 p-5 shadow-lg">
                 <div className="flex items-center justify-between">
@@ -864,7 +850,12 @@ export default function DriverPortalClient({
                   <p className="text-lg font-extrabold text-white">
                     {activeRide.customer_name}
                   </p>
-                  <p className="mt-1 text-xs text-slate-300">
+                  {activeRide.customer_phone && (
+                    <p className="mt-0.5 text-xs font-semibold text-green-400">
+                      +{activeRide.customer_phone}
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs text-slate-300">
                     📍 {activeRide.pickup_address}
                   </p>
                   <p className="mt-1 text-xs text-slate-400">
@@ -896,6 +887,22 @@ export default function DriverPortalClient({
 
                 <button
                   type="button"
+                  disabled={busy || Boolean(activeRide.driver_arrived_at)}
+                  onClick={handleDriverArrived}
+                  className={`mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-bold text-white ${
+                    activeRide.driver_arrived_at
+                      ? "bg-emerald-800/70 text-emerald-200"
+                      : "border border-emerald-500/40 bg-emerald-950/60 text-emerald-200 hover:bg-emerald-900/60"
+                  }`}
+                >
+                  <Bell className="h-4 w-4" />
+                  {activeRide.driver_arrived_at
+                    ? "✓ Customer Notified: You Arrived"
+                    : "📍 Tap: I've Reached Pickup"}
+                </button>
+
+                <button
+                  type="button"
                   disabled={busy}
                   onClick={handleCompleteRide}
                   className="mt-3 w-full rounded-xl bg-autoYellow-400 py-3 text-sm font-extrabold text-slate-950 hover:bg-autoYellow-500"
@@ -905,16 +912,155 @@ export default function DriverPortalClient({
               </section>
             )}
 
+            {statusBanner && (
+              <div
+                className={`rounded-xl border px-4 py-3 text-xs font-semibold ${
+                  statusBanner.type === "success"
+                    ? "border-green-500/40 bg-green-950/60 text-green-200"
+                    : statusBanner.type === "warning"
+                    ? "border-amber-500/40 bg-amber-950/60 text-amber-200"
+                    : statusBanner.type === "error"
+                    ? "border-red-500/40 bg-red-950/60 text-red-200"
+                    : "border-blue-500/40 bg-blue-950/60 text-blue-200"
+                }`}
+              >
+                {statusBanner.text}
+              </div>
+            )}
+
+            {/* 3. Listening Indicator when On-Duty */}
             {!pendingRideAlert &&
               !activeRide &&
-              selectedDriver.duty_status === "ON_DUTY" && (
-                <div className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-700 p-6 text-center text-xs text-slate-400">
+              driver.duty_status === "ON_DUTY" && (
+                <div className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-green-500/40 bg-green-950/20 p-4 text-center text-xs text-green-200">
                   <AlertTriangle className="h-4 w-4 text-autoYellow-400" />
                   <span>
-                    Listening for nearby ride alerts via SSE &amp; WhatsApp...
+                    On-Duty &amp; Listening — new ride requests will pop up right
+                    here at the top!
                   </span>
                 </div>
               )}
+
+            {/* 4. Wallet, Duty Toggle & GPS Card */}
+            <section className="rounded-2xl border border-slate-800 bg-slate-800/80 p-4">
+              <div className="flex items-start justify-between">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-lg font-extrabold">{driver.name}</h2>
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        driver.approval_status === "APPROVED"
+                          ? "bg-green-500/20 text-green-300"
+                          : driver.approval_status === "PENDING"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "bg-red-500/20 text-red-300"
+                      }`}
+                    >
+                      {driver.approval_status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    {driver.auto_number} • +{driver.phone}
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-900 px-3 py-2 text-right">
+                  <div className="flex items-center justify-end gap-1 text-[11px] text-slate-400">
+                    <Coins className="h-3.5 w-3.5 text-autoYellow-400" />
+                    Wallet (1 Pt = ₹1)
+                  </div>
+                  <div className="text-xl font-black text-autoYellow-400">
+                    {driver.wallet_points} pts
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-900/70 px-3 py-2 text-xs">
+                <span className="text-slate-300">Daily Pass ({todayIST}):</span>
+                {driver.last_deduction_date === todayIST ? (
+                  <span className="font-bold text-green-400">
+                    ✓ Active Today (₹0 extra per ride)
+                  </span>
+                ) : (
+                  <span className="font-semibold text-amber-300">
+                    15 pts deducted on first On-Duty
+                  </span>
+                )}
+              </div>
+
+              {driver.approval_status !== "APPROVED" && (
+                <div className="mt-3 flex items-center gap-2 rounded-xl bg-red-950/60 p-3 text-xs text-red-200">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-red-400" />
+                  <span>
+                    Verification is {driver.approval_status}. Admin must approve
+                    your DL &amp; RC before you can go On-Duty.
+                  </span>
+                </div>
+              )}
+
+              {/* Big Go On-Duty / Off-Duty Toggle */}
+              <button
+                type="button"
+                disabled={busy || driver.approval_status !== "APPROVED"}
+                onClick={handleDutyToggle}
+                className={`mt-4 flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-base font-black shadow-lg transition disabled:opacity-50 ${
+                  driver.duty_status === "ON_DUTY"
+                    ? "bg-green-600 text-white hover:bg-green-700"
+                    : "bg-autoYellow-400 text-slate-950 hover:bg-autoYellow-500"
+                }`}
+              >
+                {busy ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : (
+                  <Power className="h-5 w-5" />
+                )}
+                {driver.duty_status === "ON_DUTY"
+                  ? "🟢 ON-DUTY (Tap to Go Off-Duty)"
+                  : "🔴 OFF-DUTY (Tap to Go On-Duty)"}
+              </button>
+
+              {/* Audio Alert & GPS Row */}
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={enableAlerts}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold ${
+                    audioEnabled
+                      ? "border-green-500/40 bg-green-950/40 text-green-300"
+                      : "border-yellow-500/40 bg-yellow-500/10 text-yellow-300"
+                  }`}
+                >
+                  <Volume2 className="h-4 w-4" />
+                  {audioEnabled
+                    ? `Audio Ready (${notifPermission}${wakeLockActive ? " • Awake" : ""})`
+                    : "Enable Audio & Push"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleUpdateGps}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs font-bold text-slate-200 hover:bg-slate-800"
+                >
+                  <MapPin className="h-4 w-4 text-green-400" />
+                  Update Live GPS
+                </button>
+              </div>
+
+              {/* Quick Kozhinjampara Stand Presets */}
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {STAND_PRESETS.map((st) => (
+                  <button
+                    key={st.code}
+                    type="button"
+                    onClick={() =>
+                      handleSetStandLocation(st.shortLabel, st.lat, st.lng)
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1 text-[10px] font-semibold text-slate-300 hover:border-autoYellow-400 hover:text-autoYellow-400"
+                  >
+                    📍 {st.shortLabel}
+                  </button>
+                ))}
+              </div>
+            </section>
           </>
         )}
       </main>

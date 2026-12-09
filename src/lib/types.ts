@@ -17,6 +17,7 @@ export interface Driver {
   current_lat: number | null;
   current_lng: number | null;
   fcm_token: string | null;
+  has_pin?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -43,6 +44,7 @@ export interface Ride {
   excluded_driver_ids: string[];
   created_at: string;
   accepted_at: string | null;
+  driver_arrived_at?: string | null;
   completed_at: string | null;
 }
 

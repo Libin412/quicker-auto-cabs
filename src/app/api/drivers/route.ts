@@ -1,13 +1,28 @@
 import { NextResponse } from "next/server";
+import {
+  DRIVER_COOKIE_NAME,
+  hashDriverPin,
+  isAdminAuthenticated,
+  isValidDriverPin,
+  signDriverToken,
+} from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { normalizePhone } from "@/lib/geo";
+import { sanitizeDriverForPublicMap } from "@/lib/privacy";
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const phone = searchParams.get("phone");
+  const isAdmin = await isAdminAuthenticated();
   const db = await getDb();
 
   if (phone) {
+    if (!isAdmin) {
+      return NextResponse.json(
+        { error: "Admin authentication required" },
+        { status: 401 }
+      );
+    }
     const driver = await db.getDriverByPhone(phone);
     if (!driver) {
       return NextResponse.json({ error: "Driver not found" }, { status: 404 });
@@ -16,7 +31,14 @@ export async function GET(request: Request) {
   }
 
   const drivers = await db.listDrivers();
-  return NextResponse.json({ drivers });
+  if (isAdmin) {
+    return NextResponse.json({ drivers });
+  }
+
+  // Public callers (customer map) only receive non-sensitive map marker fields
+  return NextResponse.json({
+    drivers: drivers.map(sanitizeDriverForPublicMap),
+  });
 }
 
 export async function POST(request: Request) {
@@ -24,6 +46,14 @@ export async function POST(request: Request) {
   if (!body || !body.name || !body.phone || !body.auto_number) {
     return NextResponse.json(
       { error: "name, phone, and auto_number are required" },
+      { status: 400 }
+    );
+  }
+
+  const pin = String(body.pin || "").trim();
+  if (!isValidDriverPin(pin)) {
+    return NextResponse.json(
+      { error: "A 4 to 6 digit secret PIN is required" },
       { status: 400 }
     );
   }
@@ -58,7 +88,19 @@ export async function POST(request: Request) {
       typeof body.current_lat === "number" ? body.current_lat : 10.7402,
     current_lng:
       typeof body.current_lng === "number" ? body.current_lng : 76.8346,
+    pin_hash: hashDriverPin(pin),
   });
 
-  return NextResponse.json({ driver }, { status: 201 });
+  const isAdmin = await isAdminAuthenticated();
+  const res = NextResponse.json({ driver }, { status: 201 });
+  if (!isAdmin) {
+    res.cookies.set(DRIVER_COOKIE_NAME, signDriverToken(driver.id), {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
+  }
+  return res;
 }

@@ -23,6 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import MapView from "./MapView";
+import { STAND_PRESETS } from "@/lib/stands";
 import type {
   ApprovalStatus,
   Driver,
@@ -75,13 +76,14 @@ export default function AdminDashboardClient({
   const [newName, setNewName] = useState("");
   const [newPhone, setNewPhone] = useState("");
   const [newAuto, setNewAuto] = useState("");
+  const [newPin, setNewPin] = useState("");
   const [newDl, setNewDl] = useState("");
   const [newRc, setNewRc] = useState("");
+  const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({});
 
   // QR generator state
-  const [qrStandName, setQrStandName] = useState("Kozhinjampara Bus Stand");
-  const [qrLat, setQrLat] = useState("10.7402");
-  const [qrLng, setQrLng] = useState("76.8346");
+  const [qrMode, setQrMode] = useState<"default" | "stand">("default");
+  const [qrStandCode, setQrStandCode] = useState("1");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [qrTargetUrl, setQrTargetUrl] = useState<string>("");
 
@@ -134,18 +136,22 @@ export default function AdminDashboardClient({
     return () => es.close();
   }, [authenticated, fetchAllAdminData]);
 
-  // Generate Stand QR Code
+  // Generate Default Universal QR or Short Stand QR Code (optimized for old/low-cost cameras)
   useEffect(() => {
     if (typeof window === "undefined") return;
     const origin = window.location.origin;
-    const url = `${origin}/?stand=${encodeURIComponent(
-      qrStandName
-    )}&lat=${encodeURIComponent(qrLat)}&lng=${encodeURIComponent(qrLng)}`;
+    const url =
+      qrMode === "default" ? origin : `${origin}/q/${encodeURIComponent(qrStandCode)}`;
     setQrTargetUrl(url);
-    QRCode.toDataURL(url, { width: 260, margin: 2 })
+    QRCode.toDataURL(url, {
+      width: 600,
+      margin: 4,
+      errorCorrectionLevel: "M",
+      color: { dark: "#000000", light: "#ffffff" },
+    })
       .then(setQrDataUrl)
       .catch(() => {});
-  }, [qrStandName, qrLat, qrLng]);
+  }, [qrMode, qrStandCode]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,6 +186,27 @@ export default function AdminDashboardClient({
     if (res.ok) {
       showToast(`Driver status updated to ${status}`);
       fetchAllAdminData();
+    }
+  };
+
+  const handleSetDriverPin = async (driverId: string) => {
+    const pin = (pinDrafts[driverId] || "").trim();
+    if (!/^\d{4,6}$/.test(pin)) {
+      showToast("PIN must be 4 to 6 digits");
+      return;
+    }
+    const res = await fetch(`/api/drivers/${driverId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`Driver PIN updated for ${data.driver?.name || "driver"}`);
+      setPinDrafts((p) => ({ ...p, [driverId]: "" }));
+      fetchAllAdminData();
+    } else {
+      showToast(data.error || "Failed to update PIN");
     }
   };
 
@@ -221,6 +248,7 @@ export default function AdminDashboardClient({
         name: newName,
         phone: newPhone,
         auto_number: newAuto,
+        pin: newPin,
         license_url: newDl,
         rc_url: newRc,
       }),
@@ -231,6 +259,7 @@ export default function AdminDashboardClient({
       setNewName("");
       setNewPhone("");
       setNewAuto("");
+      setNewPin("");
       setNewDl("");
       setNewRc("");
       fetchAllAdminData();
@@ -710,8 +739,40 @@ export default function AdminDashboardClient({
                       <p className="mt-0.5 text-xs text-slate-500">
                         +{d.phone} • Duty:{" "}
                         <strong>{d.duty_status}</strong> • Wallet:{" "}
-                        <strong>{d.wallet_points} pts</strong>
+                        <strong>{d.wallet_points} pts</strong> •{" "}
+                        <span
+                          className={
+                            d.has_pin
+                              ? "font-semibold text-green-700"
+                              : "font-semibold text-amber-600"
+                          }
+                        >
+                          {d.has_pin ? "PIN Set" : "No PIN Yet"}
+                        </span>
                       </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={pinDrafts[d.id] || ""}
+                          onChange={(e) =>
+                            setPinDrafts((p) => ({
+                              ...p,
+                              [d.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Set 4-digit PIN"
+                          className="w-28 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleSetDriverPin(d.id)}
+                          className="rounded-lg bg-slate-900 px-2.5 py-1 text-xs font-bold text-autoYellow-400 hover:bg-slate-800"
+                        >
+                          {d.has_pin ? "Reset PIN" : "Set PIN"}
+                        </button>
+                      </div>
                       <div className="mt-2 flex flex-wrap gap-3 text-xs">
                         {d.license_url ? (
                           <a
@@ -790,6 +851,17 @@ export default function AdminDashboardClient({
                 value={newAuto}
                 onChange={(e) => setNewAuto(e.target.value)}
                 placeholder="Auto Reg No (KL-70-B-9999)"
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+              <input
+                required
+                type="text"
+                inputMode="numeric"
+                pattern="\d{4,6}"
+                maxLength={6}
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value)}
+                placeholder="4-digit Driver Login PIN (e.g. 4829)"
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
               />
               <input
@@ -1153,50 +1225,58 @@ export default function AdminDashboardClient({
             <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <h2 className="flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
                 <QrCode className="h-4 w-4" />
-                Auto-Stand QR Code Generator
+                Auto-Stand QR Code Generator (Old-Phone Friendly)
               </h2>
-              <input
-                value={qrStandName}
-                onChange={(e) => setQrStandName(e.target.value)}
-                placeholder="Stand Name"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  value={qrLat}
-                  onChange={(e) => setQrLat(e.target.value)}
-                  placeholder="Latitude"
-                  className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-                />
-                <input
-                  value={qrLng}
-                  onChange={(e) => setQrLng(e.target.value)}
-                  placeholder="Longitude"
-                  className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
-                />
+
+              <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setQrMode("default")}
+                  className={`rounded-lg px-3 py-2 transition ${
+                    qrMode === "default"
+                      ? "bg-slate-950 text-autoYellow-400 shadow-sm"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Universal Default QR
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQrMode("stand")}
+                  className={`rounded-lg px-3 py-2 transition ${
+                    qrMode === "stand"
+                      ? "bg-slate-950 text-autoYellow-400 shadow-sm"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Short Stand QR (/q/1..)
+                </button>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { name: "Kozhinjampara Bus Stand", lat: "10.7402", lng: "76.8346" },
-                  { name: "Athani Hospital", lat: "10.7458", lng: "76.8148" },
-                  { name: "Kozhinjampara Hospital", lat: "10.7382", lng: "76.8349" },
-                  { name: "Nattukal Junction", lat: "10.7383", lng: "76.8169" },
-                  { name: "Athikode Junction", lat: "10.7518", lng: "76.8176" },
-                ].map((preset) => (
-                  <button
-                    key={preset.name}
-                    type="button"
-                    onClick={() => {
-                      setQrStandName(preset.name);
-                      setQrLat(preset.lat);
-                      setQrLng(preset.lng);
-                    }}
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-yellow-50"
-                  >
-                    {preset.name}
-                  </button>
-                ))}
-              </div>
+
+              {qrMode === "default" ? (
+                <p className="rounded-xl border border-green-200 bg-green-50 px-3 py-2 text-xs text-green-800">
+                  <strong>Recommended for all locations &amp; budget phones:</strong>{" "}
+                  Encodes only your short base URL so the QR squares stay large
+                  and scan fast. Customers tap their stand or GPS on the page.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {STAND_PRESETS.map((preset) => (
+                    <button
+                      key={preset.code}
+                      type="button"
+                      onClick={() => setQrStandCode(preset.code)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
+                        qrStandCode === preset.code
+                          ? "border-slate-900 bg-autoYellow-400 text-slate-950"
+                          : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-yellow-50"
+                      }`}
+                    >
+                      /q/{preset.code} — {preset.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {qrDataUrl && (
                 <div className="flex flex-col items-center rounded-xl border border-dashed border-slate-300 bg-slate-50 p-4">
@@ -1204,20 +1284,22 @@ export default function AdminDashboardClient({
                   <img
                     src={qrDataUrl}
                     alt="Stand QR Code"
-                    className="h-44 w-44 rounded-lg border border-slate-200 bg-white p-2"
+                    className="h-52 w-52 rounded-lg border border-slate-200 bg-white p-2"
                   />
-                  <p className="mt-2 max-w-full break-all text-center text-[10px] text-slate-500">
+                  <p className="mt-2 max-w-full break-all text-center text-xs font-bold text-slate-700">
                     {qrTargetUrl}
                   </p>
                   <a
                     href={qrDataUrl}
-                    download={`qr-${qrStandName
-                      .toLowerCase()
-                      .replace(/\s+/g, "-")}.png`}
+                    download={
+                      qrMode === "default"
+                        ? "qr-quicker-auto-default.png"
+                        : `qr-stand-${qrStandCode}.png`
+                    }
                     className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-autoYellow-400 px-4 py-2 text-xs font-bold text-slate-950"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Printable QR
+                    Download High-Contrast Printable QR
                   </a>
                 </div>
               )}

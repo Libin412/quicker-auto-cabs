@@ -1,4 +1,5 @@
 import path from "node:path";
+import { hashDriverPin } from "../auth";
 import { getTodayIST } from "../geo";
 import { PostgresDatabaseAdapter } from "./postgres";
 import { SqliteDatabaseAdapter } from "./sqlite";
@@ -26,6 +27,7 @@ export async function seedInitialData(db: DatabaseAdapter): Promise<void> {
   if (count > 0) return;
 
   const today = getTodayIST();
+  const demoPinHash = hashDriverPin("1234");
 
   // 3 Approved Drivers around Kozhinjampara / Nattukal / Athikode, Palakkad + 1 Pending Driver at Athani Hospital
   const d1 = await db.createDriver({
@@ -41,6 +43,7 @@ export async function seedInitialData(db: DatabaseAdapter): Promise<void> {
     last_deduction_date: today,
     current_lat: 10.7402,
     current_lng: 76.8346,
+    pin_hash: demoPinHash,
   });
 
   const d2 = await db.createDriver({
@@ -56,6 +59,7 @@ export async function seedInitialData(db: DatabaseAdapter): Promise<void> {
     last_deduction_date: today,
     current_lat: 10.7383,
     current_lng: 76.8169,
+    pin_hash: demoPinHash,
   });
 
   const d3 = await db.createDriver({
@@ -71,6 +75,7 @@ export async function seedInitialData(db: DatabaseAdapter): Promise<void> {
     last_deduction_date: null,
     current_lat: 10.7518,
     current_lng: 76.8176,
+    pin_hash: demoPinHash,
   });
 
   await db.createDriver({
@@ -86,6 +91,7 @@ export async function seedInitialData(db: DatabaseAdapter): Promise<void> {
     last_deduction_date: null,
     current_lat: 10.7458,
     current_lng: 76.8148,
+    pin_hash: demoPinHash,
   });
 
   // Seed sample wallet ledger entries

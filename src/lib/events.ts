@@ -4,6 +4,7 @@ export type RealtimeEventType =
   | "ride:created"
   | "ride:searching"
   | "ride:accepted"
+  | "ride:driver_arrived"
   | "ride:cancelled"
   | "ride:completed"
   | "driver:updated"

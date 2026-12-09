@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
+import { getAuthenticatedDriverId, isAdminAuthenticated } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { sanitizeRideForNonAdmin } from "@/lib/privacy";
 import { createAndBroadcastRide } from "@/lib/services/dispatch";
 import type { RideStatus } from "@/lib/types";
 
@@ -10,9 +12,34 @@ export async function GET(request: Request) {
     | undefined;
   const limit = Number(searchParams.get("limit") || 100);
 
+  const isAdmin = await isAdminAuthenticated();
+  const authedDriverId = await getAuthenticatedDriverId();
+
+  if (!isAdmin && !authedDriverId) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   const db = await getDb();
   const rides = await db.listRides(statusParam, limit);
-  return NextResponse.json({ rides });
+
+  if (isAdmin) {
+    return NextResponse.json({ rides });
+  }
+
+  // Authenticated drivers see customer_phone ONLY for rides assigned to them (accepted);
+  // SEARCHING broadcasts keep customer_phone hidden until accepted.
+  const driverRides = rides
+    .filter(
+      (r) =>
+        r.assigned_driver_id === authedDriverId ||
+        (r.status === "SEARCHING" &&
+          r.notified_driver_ids.includes(authedDriverId!))
+    )
+    .map((r) =>
+      r.assigned_driver_id === authedDriverId ? r : sanitizeRideForNonAdmin(r)
+    );
+
+  return NextResponse.json({ rides: driverRides });
 }
 
 export async function POST(request: Request) {
@@ -53,7 +80,7 @@ export async function POST(request: Request) {
 
   return NextResponse.json(
     {
-      ride,
+      ride: sanitizeRideForNonAdmin(ride),
       notifiedCount: notifiedDrivers.length,
       notifiedDrivers: notifiedDrivers.map((d) => ({
         id: d.id,

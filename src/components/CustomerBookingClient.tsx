@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import MapView, { type MapDriverMarker } from "./MapView";
 import { calculateEstimatedFare, haversineDistanceKm } from "@/lib/geo";
+import { STAND_PRESETS } from "@/lib/stands";
 import type { Driver, RideWithDriver, SystemSettings } from "@/lib/types";
 
 interface SearchResult {
@@ -279,6 +280,7 @@ export default function CustomerBookingClient({
     };
 
     es.addEventListener("ride:accepted", handleRideUpdate);
+    es.addEventListener("ride:driver_arrived", handleRideUpdate);
     es.addEventListener("ride:searching", handleRideUpdate);
     es.addEventListener("ride:cancelled", handleRideUpdate);
     es.addEventListener("ride:completed", handleRideUpdate);
@@ -535,10 +537,17 @@ export default function CustomerBookingClient({
                   <div className="text-4xl">🛺</div>
                 </div>
 
+                {activeRide.driver_arrived_at && (
+                  <div className="mt-3 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+                    🛺 Your Auto ({activeRide.assigned_driver.auto_number}) has
+                    arrived at the pickup point!
+                  </div>
+                )}
+
                 {settings.whatsapp_alerts_enabled && (
                   <p className="mt-3 flex items-center gap-1.5 text-xs text-green-700">
                     <ShieldCheck className="h-4 w-4 shrink-0" />
-                    WhatsApp confirmation sent to +{activeRide.customer_phone}
+                    WhatsApp confirmation sent to your mobile number
                   </p>
                 )}
 
@@ -670,6 +679,22 @@ export default function CustomerBookingClient({
                   className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium text-slate-900 focus:border-green-500 focus:outline-none"
                   placeholder="Enter pickup landmark"
                 />
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {STAND_PRESETS.map((st) => (
+                    <button
+                      key={st.code}
+                      type="button"
+                      onClick={() => {
+                        setPickupCoords([st.lat, st.lng]);
+                        setPickupAddress(st.name);
+                        setGpsStatus(`Pickup set to ${st.name}`);
+                      }}
+                      className="rounded-full border border-green-200 bg-green-50/70 px-2.5 py-1 text-[11px] font-medium text-green-800 hover:border-green-400 hover:bg-green-100"
+                    >
+                      📍 {st.shortLabel}
+                    </button>
+                  ))}
+                </div>
                 {gpsStatus && (
                   <p className="mt-1 text-[11px] text-slate-500">{gpsStatus}</p>
                 )}

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { getAuthenticatedDriverId, isAdminAuthenticated } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { handleDriverGoOffDuty, handleDriverGoOnDuty } from "@/lib/services/duty";
 
@@ -7,6 +8,15 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
+  const isAdmin = await isAdminAuthenticated();
+  const authedDriverId = await getAuthenticatedDriverId();
+  if (!isAdmin && authedDriverId !== id) {
+    return NextResponse.json(
+      { error: "Driver login required to change duty status" },
+      { status: 401 }
+    );
+  }
+
   const body = await request.json().catch(() => null);
   const action = String(body?.action || "").toUpperCase();
 

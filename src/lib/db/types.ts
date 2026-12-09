@@ -46,6 +46,7 @@ export interface CreateDriverInput {
   last_deduction_date?: string | null;
   current_lat?: number | null;
   current_lng?: number | null;
+  pin_hash?: string | null;
 }
 
 export interface CreateRideInput {
@@ -81,11 +82,15 @@ export interface DatabaseAdapter {
   listDrivers(): Promise<Driver[]>;
   getDriverById(id: string): Promise<Driver | null>;
   getDriverByPhone(phone: string): Promise<Driver | null>;
+  getDriverAuthByPhone(
+    phone: string
+  ): Promise<{ driver: Driver; pinHash: string | null } | null>;
   createDriver(input: CreateDriverInput): Promise<Driver>;
   updateDriverApproval(
     id: string,
     status: ApprovalStatus
   ): Promise<Driver | null>;
+  updateDriverPinHash(id: string, pinHash: string): Promise<Driver | null>;
   updateDriverDocuments(
     id: string,
     licenseUrl: string,
@@ -138,6 +143,10 @@ export interface DatabaseAdapter {
     rideId: string,
     excludeDriverId: string | null,
     notifiedDriverIds: string[]
+  ): Promise<RideWithDriver | null>;
+  markDriverArrived(
+    rideId: string,
+    driverId: string
   ): Promise<RideWithDriver | null>;
   completeRide(rideId: string): Promise<RideWithDriver | null>;
 

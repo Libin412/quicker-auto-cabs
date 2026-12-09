@@ -36,6 +36,7 @@ function mapDriver(row: Record<string, unknown>): Driver {
     current_lat: row.current_lat == null ? null : Number(row.current_lat),
     current_lng: row.current_lng == null ? null : Number(row.current_lng),
     fcm_token: row.fcm_token == null ? null : String(row.fcm_token),
+    has_pin: Boolean(row.pin_hash),
     created_at: new Date(String(row.created_at)).toISOString(),
     updated_at: new Date(String(row.updated_at)).toISOString(),
   };
@@ -69,6 +70,9 @@ function mapRide(row: Record<string, unknown>): Ride {
     created_at: new Date(String(row.created_at)).toISOString(),
     accepted_at: row.accepted_at
       ? new Date(String(row.accepted_at)).toISOString()
+      : null,
+    driver_arrived_at: row.driver_arrived_at
+      ? new Date(String(row.driver_arrived_at)).toISOString()
       : null,
     completed_at: row.completed_at
       ? new Date(String(row.completed_at)).toISOString()
@@ -117,9 +121,11 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         current_lat DOUBLE PRECISION DEFAULT NULL,
         current_lng DOUBLE PRECISION DEFAULT NULL,
         fcm_token TEXT DEFAULT NULL,
+        pin_hash TEXT DEFAULT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE drivers ADD COLUMN IF NOT EXISTS pin_hash TEXT DEFAULT NULL;
       CREATE INDEX IF NOT EXISTS idx_drivers_active_coords
         ON drivers (approval_status, duty_status, current_lat, current_lng);
 
@@ -141,8 +147,10 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         excluded_driver_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         accepted_at TIMESTAMPTZ DEFAULT NULL,
+        driver_arrived_at TIMESTAMPTZ DEFAULT NULL,
         completed_at TIMESTAMPTZ DEFAULT NULL
       );
+      ALTER TABLE rides ADD COLUMN IF NOT EXISTS driver_arrived_at TIMESTAMPTZ DEFAULT NULL;
 
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -258,16 +266,31 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
     return rows[0] ? mapDriver(rows[0]) : null;
   }
 
+  async getDriverAuthByPhone(
+    phone: string
+  ): Promise<{ driver: Driver; pinHash: string | null } | null> {
+    await this.init();
+    const { rows } = await this.pool.query(
+      "SELECT * FROM drivers WHERE phone = $1",
+      [normalizePhone(phone)]
+    );
+    if (!rows[0]) return null;
+    return {
+      driver: mapDriver(rows[0]),
+      pinHash: rows[0].pin_hash == null ? null : String(rows[0].pin_hash),
+    };
+  }
+
   async createDriver(input: CreateDriverInput): Promise<Driver> {
     await this.init();
     const { rows } = await this.pool.query(
       `INSERT INTO drivers (
         id, name, phone, auto_number, license_url, rc_url,
         approval_status, duty_status, wallet_points, last_deduction_date,
-        current_lat, current_lng
+        current_lat, current_lng, pin_hash
       ) VALUES (
         COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6,
-        $7, $8, $9, $10, $11, $12
+        $7, $8, $9, $10, $11, $12, $13
       ) RETURNING *`,
       [
         input.id ?? null,
@@ -282,9 +305,22 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         input.last_deduction_date ?? null,
         input.current_lat ?? null,
         input.current_lng ?? null,
+        input.pin_hash ?? null,
       ]
     );
     return mapDriver(rows[0]);
+  }
+
+  async updateDriverPinHash(
+    id: string,
+    pinHash: string
+  ): Promise<Driver | null> {
+    await this.init();
+    const { rows } = await this.pool.query(
+      "UPDATE drivers SET pin_hash = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+      [pinHash, id]
+    );
+    return rows[0] ? mapDriver(rows[0]) : null;
   }
 
   async updateDriverApproval(
@@ -722,12 +758,28 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
          SET status = 'SEARCHING',
              assigned_driver_id = NULL,
              accepted_at = NULL,
+             driver_arrived_at = NULL,
              excluded_driver_ids = $1::jsonb,
              notified_driver_ids = $2::jsonb
          WHERE id = $3`,
         [JSON.stringify(excluded), JSON.stringify(notifiedDriverIds), rideId]
       );
     });
+    return this.getRideById(rideId);
+  }
+
+  async markDriverArrived(
+    rideId: string,
+    driverId: string
+  ): Promise<RideWithDriver | null> {
+    await this.init();
+    const { rowCount } = await this.pool.query(
+      `UPDATE rides
+       SET driver_arrived_at = COALESCE(driver_arrived_at, NOW())
+       WHERE id = $1 AND status = 'ACCEPTED' AND assigned_driver_id = $2`,
+      [rideId, driverId]
+    );
+    if (!rowCount) return null;
     return this.getRideById(rideId);
   }
 

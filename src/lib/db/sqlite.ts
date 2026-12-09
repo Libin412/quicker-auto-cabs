@@ -70,6 +70,7 @@ function mapDriver(row: Record<string, unknown>): Driver {
     current_lat: row.current_lat == null ? null : Number(row.current_lat),
     current_lng: row.current_lng == null ? null : Number(row.current_lng),
     fcm_token: row.fcm_token == null ? null : String(row.fcm_token),
+    has_pin: Boolean(row.pin_hash),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
@@ -95,6 +96,8 @@ function mapRide(row: Record<string, unknown>): Ride {
     excluded_driver_ids: parseJsonArray(row.excluded_driver_ids),
     created_at: String(row.created_at),
     accepted_at: row.accepted_at == null ? null : String(row.accepted_at),
+    driver_arrived_at:
+      row.driver_arrived_at == null ? null : String(row.driver_arrived_at),
     completed_at: row.completed_at == null ? null : String(row.completed_at),
   };
 }
@@ -150,6 +153,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         current_lat REAL DEFAULT NULL,
         current_lng REAL DEFAULT NULL,
         fcm_token TEXT DEFAULT NULL,
+        pin_hash TEXT DEFAULT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -175,6 +179,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         excluded_driver_ids TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         accepted_at TEXT DEFAULT NULL,
+        driver_arrived_at TEXT DEFAULT NULL,
         completed_at TEXT DEFAULT NULL
       );
 
@@ -217,6 +222,18 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     try {
       this.db.exec(
         "ALTER TABLE system_settings ADD COLUMN whatsapp_alerts_enabled INTEGER NOT NULL DEFAULT 0;"
+      );
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec("ALTER TABLE drivers ADD COLUMN pin_hash TEXT DEFAULT NULL;");
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(
+        "ALTER TABLE rides ADD COLUMN driver_arrived_at TEXT DEFAULT NULL;"
       );
     } catch {
       // column already exists
@@ -311,6 +328,21 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     return row ? mapDriver(row) : null;
   }
 
+  async getDriverAuthByPhone(
+    phone: string
+  ): Promise<{ driver: Driver; pinHash: string | null } | null> {
+    await this.init();
+    const normalized = normalizePhone(phone);
+    const row = this.db
+      .prepare("SELECT * FROM drivers WHERE phone = ?")
+      .get(normalized);
+    if (!row) return null;
+    return {
+      driver: mapDriver(row),
+      pinHash: row.pin_hash == null ? null : String(row.pin_hash),
+    };
+  }
+
   async createDriver(input: CreateDriverInput): Promise<Driver> {
     await this.init();
     const id = input.id || crypto.randomUUID();
@@ -322,8 +354,8 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         `INSERT INTO drivers (
           id, name, phone, auto_number, license_url, rc_url,
           approval_status, duty_status, wallet_points, last_deduction_date,
-          current_lat, current_lng, fcm_token, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+          current_lat, current_lng, fcm_token, pin_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
       )
       .run(
         id,
@@ -338,6 +370,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         input.last_deduction_date ?? null,
         input.current_lat ?? null,
         input.current_lng ?? null,
+        input.pin_hash ?? null,
         now,
         now
       );
@@ -345,6 +378,18 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     const created = await this.getDriverById(id);
     if (!created) throw new Error("Failed to create driver");
     return created;
+  }
+
+  async updateDriverPinHash(
+    id: string,
+    pinHash: string
+  ): Promise<Driver | null> {
+    await this.init();
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE drivers SET pin_hash = ?, updated_at = ? WHERE id = ?")
+      .run(pinHash, now, id);
+    return this.getDriverById(id);
   }
 
   async updateDriverApproval(
@@ -845,6 +890,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
            SET status = 'SEARCHING',
                assigned_driver_id = NULL,
                accepted_at = NULL,
+               driver_arrived_at = NULL,
                excluded_driver_ids = ?,
                notified_driver_ids = ?
            WHERE id = ?`
@@ -855,6 +901,23 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
           rideId
         );
     });
+    return this.getRideById(rideId);
+  }
+
+  async markDriverArrived(
+    rideId: string,
+    driverId: string
+  ): Promise<RideWithDriver | null> {
+    await this.init();
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE rides
+         SET driver_arrived_at = COALESCE(driver_arrived_at, ?)
+         WHERE id = ? AND status = 'ACCEPTED' AND assigned_driver_id = ?`
+      )
+      .run(now, rideId, driverId);
+    if (res.changes === 0) return null;
     return this.getRideById(rideId);
   }
 
