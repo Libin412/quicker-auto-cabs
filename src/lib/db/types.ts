@@ -138,6 +138,10 @@ export interface DatabaseAdapter {
     driverIds: string[]
   ): Promise<RideWithDriver | null>;
   acceptRideAtomic(rideId: string, driverId: string): Promise<AcceptRideResult>;
+  rejectRideByDriver(
+    rideId: string,
+    driverId: string
+  ): Promise<RideWithDriver | null>;
   cancelRide(rideId: string): Promise<RideWithDriver | null>;
   reopenRideSearch(
     rideId: string,

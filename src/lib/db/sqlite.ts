@@ -859,6 +859,38 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     });
   }
 
+  async rejectRideByDriver(
+    rideId: string,
+    driverId: string
+  ): Promise<RideWithDriver | null> {
+    await this.init();
+    let updated = false;
+    this.runTransaction(() => {
+      const row = this.db
+        .prepare("SELECT * FROM rides WHERE id = ?")
+        .get(rideId);
+      if (!row || row.status !== "SEARCHING") return;
+
+      const notified = parseJsonArray(row.notified_driver_ids).filter(
+        (id) => id !== driverId
+      );
+      const excluded = parseJsonArray(row.excluded_driver_ids);
+      if (!excluded.includes(driverId)) {
+        excluded.push(driverId);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE rides
+           SET notified_driver_ids = ?, excluded_driver_ids = ?
+           WHERE id = ? AND status = 'SEARCHING'`
+        )
+        .run(JSON.stringify(notified), JSON.stringify(excluded), rideId);
+      updated = true;
+    });
+    return updated ? this.getRideById(rideId) : null;
+  }
+
   async cancelRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
     this.db

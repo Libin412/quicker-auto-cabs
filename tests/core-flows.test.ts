@@ -258,3 +258,31 @@ test("Driver PIN auth, customer phone redaction, arrival ping, and short QR code
   assert.equal(getStandByCode("1")?.name, "Kozhinjampara Bus Stand");
   assert.equal(getStandByCode("2")?.name, "Athani Hospital");
 });
+
+test("Driver can reject an incoming ride without cancelling it for other nearby drivers", async () => {
+  const db = await setupFreshTestDb();
+  const ramesh = await db.getDriverByPhone("919845011101");
+  const suresh = await db.getDriverByPhone("919845011102");
+  assert.ok(ramesh && suresh);
+
+  const { ride } = await createAndBroadcastRide(db, {
+    customer_name: "Priya",
+    customer_phone: "9876500001",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Nattukal Junction",
+    drop_lat: 10.7383,
+    drop_lng: 76.8169,
+  });
+
+  assert.ok(ride.notified_driver_ids.includes(ramesh.id));
+  assert.ok(ride.notified_driver_ids.includes(suresh.id));
+
+  const afterReject = await db.rejectRideByDriver(ride.id, ramesh.id);
+  assert.ok(afterReject);
+  assert.equal(afterReject.status, "SEARCHING");
+  assert.equal(afterReject.notified_driver_ids.includes(ramesh.id), false);
+  assert.equal(afterReject.excluded_driver_ids.includes(ramesh.id), true);
+  assert.equal(afterReject.notified_driver_ids.includes(suresh.id), true);
+});

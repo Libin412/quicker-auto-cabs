@@ -727,6 +727,38 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
     });
   }
 
+  async rejectRideByDriver(
+    rideId: string,
+    driverId: string
+  ): Promise<RideWithDriver | null> {
+    await this.init();
+    const updated = await this.withTx(async (client) => {
+      const { rows } = await client.query(
+        "SELECT * FROM rides WHERE id = $1 FOR UPDATE",
+        [rideId]
+      );
+      if (!rows[0] || rows[0].status !== "SEARCHING") return false;
+
+      const ride = mapRide(rows[0]);
+      const notified = ride.notified_driver_ids.filter(
+        (id) => id !== driverId
+      );
+      const excluded = [...ride.excluded_driver_ids];
+      if (!excluded.includes(driverId)) {
+        excluded.push(driverId);
+      }
+
+      await client.query(
+        `UPDATE rides
+         SET notified_driver_ids = $1::jsonb, excluded_driver_ids = $2::jsonb
+         WHERE id = $3 AND status = 'SEARCHING'`,
+        [JSON.stringify(notified), JSON.stringify(excluded), rideId]
+      );
+      return true;
+    });
+    return updated ? this.getRideById(rideId) : null;
+  }
+
   async cancelRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
     await this.pool.query(
