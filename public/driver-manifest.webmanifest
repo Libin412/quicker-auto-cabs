@@ -1,0 +1,18 @@
+{
+  "name": "Quicker Auto Cabs — Driver Portal",
+  "short_name": "Quicker Driver",
+  "description": "Receive live auto ride alerts even when the screen is off or browser is closed.",
+  "start_url": "/driver",
+  "scope": "/driver",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#FACC15",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

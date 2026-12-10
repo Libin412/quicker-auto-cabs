@@ -331,4 +331,12 @@ test("VAPID keys persist and driver push subscriptions save, list, and delete cl
   await db.deletePushSubscriptionByEndpoint(endpoint);
   const afterDelete = await db.listDriverPushSubscriptions([ramesh.id]);
   assert.equal(afterDelete.length, 0);
+
+  // Admin can turn off customer fare display
+  const initialSettings = await db.getSettings();
+  assert.equal(initialSettings.show_fare_to_customer, true);
+  const updatedSettings = await db.updateSettings({
+    show_fare_to_customer: false,
+  });
+  assert.equal(updatedSettings.show_fare_to_customer, false);
 });

@@ -177,11 +177,13 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         base_fare INTEGER NOT NULL DEFAULT 30,
         per_km_fare INTEGER NOT NULL DEFAULT 15,
         whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        show_fare_to_customer BOOLEAN NOT NULL DEFAULT TRUE,
         vapid_public_key TEXT DEFAULT NULL,
         vapid_private_key TEXT DEFAULT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS show_fare_to_customer BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS vapid_public_key TEXT DEFAULT NULL;
       ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS vapid_private_key TEXT DEFAULT NULL;
       INSERT INTO system_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
@@ -224,6 +226,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       base_fare: Number(r.base_fare),
       per_km_fare: Number(r.per_km_fare),
       whatsapp_alerts_enabled: Boolean(r.whatsapp_alerts_enabled ?? false),
+      show_fare_to_customer: Boolean(r.show_fare_to_customer ?? true),
       updated_at: new Date(String(r.updated_at)).toISOString(),
     };
   }
@@ -237,13 +240,14 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         | "base_fare"
         | "per_km_fare"
         | "whatsapp_alerts_enabled"
+        | "show_fare_to_customer"
       >
     >
   ): Promise<SystemSettings> {
     const cur = await this.getSettings();
     const { rows } = await this.pool.query(
       `UPDATE system_settings
-       SET search_radius_km = $1, daily_deduction_cost = $2, base_fare = $3, per_km_fare = $4, whatsapp_alerts_enabled = $5, updated_at = NOW()
+       SET search_radius_km = $1, daily_deduction_cost = $2, base_fare = $3, per_km_fare = $4, whatsapp_alerts_enabled = $5, show_fare_to_customer = $6, updated_at = NOW()
        WHERE id = 1 RETURNING *`,
       [
         patch.search_radius_km ?? cur.search_radius_km,
@@ -251,6 +255,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         patch.base_fare ?? cur.base_fare,
         patch.per_km_fare ?? cur.per_km_fare,
         patch.whatsapp_alerts_enabled ?? cur.whatsapp_alerts_enabled,
+        patch.show_fare_to_customer ?? cur.show_fare_to_customer,
       ]
     );
     const r = rows[0];
@@ -261,6 +266,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       base_fare: Number(r.base_fare),
       per_km_fare: Number(r.per_km_fare),
       whatsapp_alerts_enabled: Boolean(r.whatsapp_alerts_enabled ?? false),
+      show_fare_to_customer: Boolean(r.show_fare_to_customer ?? true),
       updated_at: new Date(String(r.updated_at)).toISOString(),
     };
   }

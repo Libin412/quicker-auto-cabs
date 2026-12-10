@@ -1,8 +1,8 @@
 {
-  "name": "Quicker Auto Cabs — Driver Portal",
-  "short_name": "Quicker Driver",
-  "description": "Receive live auto ride alerts even when the screen is off or browser is closed.",
-  "start_url": "/driver",
+  "name": "Quicker Auto Cabs",
+  "short_name": "Quicker Auto",
+  "description": "Book nearby auto-rickshaws in seconds without scanning QR every time.",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#F8FAFC",

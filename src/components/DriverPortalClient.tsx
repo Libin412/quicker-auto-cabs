@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  AlertTriangle,
   Bell,
   CheckCircle2,
   Coins,
+  Download,
   ExternalLink,
   KeyRound,
   Loader2,
@@ -16,6 +16,7 @@ import {
   Navigation,
   Phone,
   Power,
+  Radio,
   ShieldAlert,
   UserPlus,
   Volume2,
@@ -66,7 +67,6 @@ export default function DriverPortalClient({
   const [regRc, setRegRc] = useState("");
 
   const [audioEnabled, setAudioEnabled] = useState(false);
-  const [notifPermission, setNotifPermission] = useState<string>("default");
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [installPrompt, setInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
@@ -88,9 +88,6 @@ export default function DriverPortalClient({
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   useEffect(() => {
-    if (typeof window !== "undefined" && "Notification" in window) {
-      setNotifPermission(Notification.permission);
-    }
     const handleBeforeInstall = (e: Event) => {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
@@ -101,7 +98,7 @@ export default function DriverPortalClient({
     };
   }, []);
 
-  // Synthesize a loud, unmistakable multi-tone auto alert via Web Audio API
+  // Multi-tone alert sound via Web Audio API
   const playLoudAlertSound = useCallback(() => {
     try {
       if (typeof navigator !== "undefined" && "vibrate" in navigator) {
@@ -140,7 +137,6 @@ export default function DriverPortalClient({
     }
   }, []);
 
-  // Repeat loud siren every 3s while an incoming ride alert is waiting
   useEffect(() => {
     if (!pendingRideAlert || ringMuted) return;
     const timer = setInterval(() => {
@@ -149,7 +145,6 @@ export default function DriverPortalClient({
     return () => clearInterval(timer);
   }, [pendingRideAlert, ringMuted, playLoudAlertSound]);
 
-  // Auto-scroll to top immediately when a new ride alert pops in
   useEffect(() => {
     if (pendingRideAlert && typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "smooth" });
@@ -201,7 +196,6 @@ export default function DriverPortalClient({
     let perm: NotificationPermission = "default";
     if (typeof window !== "undefined" && "Notification" in window) {
       perm = await Notification.requestPermission();
-      setNotifPermission(perm);
     }
     try {
       const nav = navigator as Navigator & {
@@ -214,15 +208,15 @@ export default function DriverPortalClient({
         setWakeLockActive(true);
       }
     } catch {
-      // Wake lock optional on unsupported browsers
+      // Wake lock optional
     }
 
     const pushOk = perm === "granted" ? await subscribeToBackgroundPush() : false;
     setStatusBanner({
       type: pushOk ? "success" : "info",
       text: pushOk
-        ? "Background Push + Siren Active! You will get alerts even when screen is off or browser is closed."
-        : "Audio Siren enabled! Allow browser Notifications to also receive alerts when screen is off.",
+        ? "Sound & background notifications are now active."
+        : "Sound alert turned on. Allow browser notifications to receive alerts when screen is off.",
     });
   };
 
@@ -305,7 +299,7 @@ export default function DriverPortalClient({
         setPendingRideAlert({ ride, distanceKm: dist });
         setStatusBanner({
           type: "info",
-          text: "New Ride Request! Accept or Reject below.",
+          text: "New ride request received.",
         });
         playLoudAlertSound();
 
@@ -314,8 +308,8 @@ export default function DriverPortalClient({
           "Notification" in window &&
           Notification.permission === "granted"
         ) {
-          new Notification("🛺 New Quicker Auto Ride!", {
-            body: `Pickup: ${ride.pickup_address} • Est. ₹${ride.estimated_fare}`,
+          new Notification("New Quicker Auto Ride", {
+            body: `Pickup: ${ride.pickup_address}`,
           });
         }
       } catch {
@@ -333,8 +327,8 @@ export default function DriverPortalClient({
           type: "warning",
           text:
             evt.data?.reason === "TIMED_OUT"
-              ? "Ride offer timed out (20s) — sent to the next nearby auto."
-              : "Ride already accepted by another nearby driver.",
+              ? "Request timed out and moved to the next nearby driver."
+              : "Ride already accepted by another driver.",
         });
       } catch {
         // ignore
@@ -387,12 +381,10 @@ export default function DriverPortalClient({
       }
     });
 
-    // Lightweight 5s poll fallback in case proxy buffers SSE
     const poll = setInterval(() => {
       refreshDriverAndActiveRide();
     }, 5000);
 
-    // Sync Service Worker push subscription if permission is already granted
     if (
       typeof window !== "undefined" &&
       "Notification" in window &&
@@ -442,7 +434,7 @@ export default function DriverPortalClient({
       if (!res.ok) {
         setStatusBanner({
           type: "error",
-          text: data.error || "Login failed. Check your phone number and PIN.",
+          text: data.error || "Incorrect phone number or PIN.",
         });
         return;
       }
@@ -450,10 +442,10 @@ export default function DriverPortalClient({
       setLoginPin("");
       setStatusBanner({
         type: "success",
-        text: `Signed in securely as ${data.driver.name}`,
+        text: `Welcome back, ${data.driver.name}.`,
       });
     } catch {
-      setStatusBanner({ type: "error", text: "Network error during login" });
+      setStatusBanner({ type: "error", text: "Network error during login." });
     } finally {
       setBusy(false);
     }
@@ -488,7 +480,7 @@ export default function DriverPortalClient({
       if (!res.ok) {
         setStatusBanner({
           type: "error",
-          text: data.error || "Registration failed",
+          text: data.error || "Registration failed.",
         });
         return;
       }
@@ -502,7 +494,7 @@ export default function DriverPortalClient({
       setRegRc("");
       setStatusBanner({
         type: "info",
-        text: "Registration submitted! Status is PENDING until Admin approves your DL & RC.",
+        text: "Submitted for verification. Admin will approve your account shortly.",
       });
     } finally {
       setBusy(false);
@@ -527,10 +519,10 @@ export default function DriverPortalClient({
       }
       setStatusBanner({
         type: res.ok ? "success" : "error",
-        text: data.message || data.error || "Status updated",
+        text: data.message || data.error || "Duty status updated.",
       });
     } catch {
-      setStatusBanner({ type: "error", text: "Network error toggling shift" });
+      setStatusBanner({ type: "error", text: "Network error toggling shift." });
     } finally {
       setBusy(false);
     }
@@ -551,7 +543,7 @@ export default function DriverPortalClient({
         setActiveRide(data.ride);
         setStatusBanner({
           type: "success",
-          text: "Ride locked! Call customer or navigate to pickup.",
+          text: "Ride confirmed. Head to the pickup point.",
         });
       } else {
         setPendingRideAlert(null);
@@ -559,7 +551,7 @@ export default function DriverPortalClient({
           type: "warning",
           text:
             data.reason === "ALREADY_TAKEN"
-              ? "Ride already taken by another driver."
+              ? "Ride already accepted by another driver."
               : data.error || "Could not accept ride.",
         });
       }
@@ -578,7 +570,7 @@ export default function DriverPortalClient({
       setPendingRideAlert(null);
       setStatusBanner({
         type: "info",
-        text: "Ride declined. Listening for other nearby requests.",
+        text: "Ride declined. Listening for next request.",
       });
     } catch {
       setPendingRideAlert(null);
@@ -599,7 +591,7 @@ export default function DriverPortalClient({
         setActiveRide(data.ride);
         setStatusBanner({
           type: "success",
-          text: "Customer notified that your auto has arrived at pickup!",
+          text: "Customer notified that you have arrived.",
         });
       }
     } finally {
@@ -618,7 +610,7 @@ export default function DriverPortalClient({
         setActiveRide(null);
         setStatusBanner({
           type: "success",
-          text: "Ride marked completed! Ready for next booking.",
+          text: "Trip completed. Ready for your next ride.",
         });
       }
     } finally {
@@ -643,14 +635,14 @@ export default function DriverPortalClient({
           setDriver(data.driver);
           setStatusBanner({
             type: "success",
-            text: `GPS updated (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`,
+            text: "Location updated via GPS.",
           });
         }
       },
       () => {
         setStatusBanner({
           type: "warning",
-          text: "Browser GPS blocked. Using registered stand coordinates.",
+          text: "GPS permission blocked. Tap a stand below to set location.",
         });
       }
     );
@@ -672,7 +664,7 @@ export default function DriverPortalClient({
       setDriver(data.driver);
       setStatusBanner({
         type: "success",
-        text: `Stand updated to ${label} (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+        text: `Stand set to ${label}.`,
       });
     }
   };
@@ -680,37 +672,40 @@ export default function DriverPortalClient({
   const todayIST = getTodayIST();
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-12 text-slate-900">
-      {/* Bright Yellow Top Bar matching Customer & Admin branding */}
-      <header className="sticky top-0 z-30 border-b border-yellow-500/30 bg-autoYellow-400 px-4 py-3 shadow-sm">
-        <div className="mx-auto flex max-w-xl items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">🛺</span>
+    <div className="min-h-screen bg-slate-100 pb-10 text-slate-900">
+      {/* Clean Mobile Header */}
+      <header className="sticky top-0 z-30 border-b border-yellow-500/20 bg-autoYellow-400 px-4 py-2.5 shadow-sm">
+        <div className="mx-auto flex max-w-lg items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-950 text-sm font-black text-autoYellow-400 shadow-sm">
+              Q
+            </div>
             <div>
-              <h1 className="text-base font-extrabold tracking-tight text-slate-950">
-                Quicker Auto — Driver Portal
+              <h1 className="text-base font-extrabold leading-tight tracking-tight text-slate-950">
+                Quicker Driver
               </h1>
-              <p className="text-[11px] font-semibold text-slate-800">
+              <p className="text-[11px] font-medium text-slate-800">
                 {driver
                   ? `${driver.name} • ${driver.auto_number}`
-                  : "Verified Driver Sign-In"}
+                  : "Driver Sign-In"}
               </p>
             </div>
           </div>
+
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             {driver && (
               <button
                 type="button"
                 onClick={handleLogout}
-                className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-white shadow-sm hover:bg-red-700"
+                className="inline-flex items-center gap-1 rounded-lg bg-white/90 px-2.5 py-1.5 text-red-700 shadow-sm hover:bg-white"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                Log Out
+                Sign Out
               </button>
             )}
             <Link
               href="/"
-              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-900 hover:bg-slate-900/20"
+              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-950 hover:bg-slate-900/15"
             >
               Book
             </Link>
@@ -724,16 +719,16 @@ export default function DriverPortalClient({
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl space-y-4 px-4 pt-4">
-        {/* LOGGED-OUT VIEW: Clean Light Driver Sign-In + Self-Registration */}
+      <main className="mx-auto max-w-lg space-y-3.5 px-3.5 pt-3.5">
         {!driver ? (
-          <section className="space-y-4">
+          /* LOGGED-OUT VIEW */
+          <section className="space-y-3.5">
             <form
               onSubmit={handleLogin}
               className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
             >
               <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-autoYellow-400 text-slate-950 shadow-sm">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-autoYellow-400 text-slate-950">
                   <Lock className="h-5 w-5" />
                 </div>
                 <div>
@@ -741,28 +736,28 @@ export default function DriverPortalClient({
                     Driver Login
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Enter your registered phone &amp; 4-digit secret PIN
+                    Sign in with your registered mobile and PIN
                   </p>
                 </div>
               </div>
 
               <div className="mt-4 space-y-3">
                 <div>
-                  <label className="text-xs font-bold text-slate-700">
-                    Registered Mobile Number
+                  <label className="text-xs font-semibold text-slate-700">
+                    Mobile Number
                   </label>
                   <input
                     type="tel"
                     required
                     value={loginPhone}
                     onChange={(e) => setLoginPhone(e.target.value)}
-                    placeholder="10-digit mobile (e.g. 9845011101)"
-                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none"
+                    placeholder="10-digit mobile number"
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-bold text-slate-700">
-                    4-Digit Secret PIN
+                  <label className="text-xs font-semibold text-slate-700">
+                    Secret PIN
                   </label>
                   <input
                     type="password"
@@ -771,15 +766,15 @@ export default function DriverPortalClient({
                     maxLength={6}
                     value={loginPin}
                     onChange={(e) => setLoginPin(e.target.value)}
-                    placeholder="•••• (Ask Admin if you don't have a PIN yet)"
-                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm tracking-widest text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:outline-none"
+                    placeholder="4-digit PIN"
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm tracking-widest text-slate-900 placeholder-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
                   />
                 </div>
               </div>
 
               {statusBanner && (
                 <div
-                  className={`mt-3 rounded-xl border px-3 py-2.5 text-xs font-semibold ${
+                  className={`mt-3 rounded-xl border px-3 py-2.5 text-xs font-medium ${
                     statusBanner.type === "error"
                       ? "border-red-200 bg-red-50 text-red-700"
                       : "border-blue-200 bg-blue-50 text-blue-700"
@@ -792,26 +787,26 @@ export default function DriverPortalClient({
               <button
                 type="submit"
                 disabled={busy}
-                className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 py-3.5 text-sm font-extrabold text-autoYellow-400 shadow-sm hover:bg-slate-900 disabled:opacity-50"
+                className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 py-3.5 text-sm font-bold text-autoYellow-400 shadow-sm hover:bg-slate-900 disabled:opacity-50"
               >
                 {busy ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <KeyRound className="h-4 w-4" />
                 )}
-                Log In to My Driver Account
+                Sign In
               </button>
 
               <div className="mt-4 border-t border-slate-100 pt-3 text-center">
                 <button
                   type="button"
                   onClick={() => setShowRegister((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-950 hover:underline"
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-950"
                 >
                   <UserPlus className="h-3.5 w-3.5 text-amber-600" />
                   {showRegister
-                    ? "Hide Registration Form"
-                    : "New Driver? Register Your Auto Here"}
+                    ? "Close Registration"
+                    : "New Driver? Register Auto"}
                 </button>
               </div>
             </form>
@@ -821,15 +816,15 @@ export default function DriverPortalClient({
                 onSubmit={handleRegisterDriver}
                 className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-sm"
               >
-                <p className="text-sm font-extrabold text-slate-900">
-                  Driver Self-Onboarding (Requires Admin Approval)
+                <p className="text-sm font-bold text-slate-900">
+                  Register New Driver
                 </p>
                 <input
                   required
                   value={regName}
                   onChange={(e) => setRegName(e.target.value)}
                   placeholder="Full Name"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                 />
                 <div className="grid grid-cols-2 gap-2">
                   <input
@@ -837,15 +832,15 @@ export default function DriverPortalClient({
                     type="tel"
                     value={regPhone}
                     onChange={(e) => setRegPhone(e.target.value)}
-                    placeholder="10-digit WhatsApp No"
-                    className="rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                    placeholder="10-digit Mobile"
+                    className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                   />
                   <input
                     required
                     value={regAuto}
                     onChange={(e) => setRegAuto(e.target.value)}
                     placeholder="Auto No (KL-70-B-1234)"
-                    className="rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                    className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                   />
                 </div>
                 <input
@@ -856,82 +851,82 @@ export default function DriverPortalClient({
                   maxLength={6}
                   value={regPin}
                   onChange={(e) => setRegPin(e.target.value)}
-                  placeholder="Create 4-digit Secret PIN (keep private!)"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                  placeholder="Create 4-digit PIN"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                 />
                 <input
                   value={regDl}
                   onChange={(e) => setRegDl(e.target.value)}
-                  placeholder="Driving License URL (optional)"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                  placeholder="Driving License link (optional)"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                 />
                 <input
                   value={regRc}
                   onChange={(e) => setRegRc(e.target.value)}
-                  placeholder="RC Book URL (optional)"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2.5 text-slate-900"
+                  placeholder="RC Book link (optional)"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-slate-900 focus:bg-white focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={busy}
-                  className="w-full rounded-xl bg-autoYellow-400 py-3 text-sm font-extrabold text-slate-950 hover:bg-autoYellow-500"
+                  className="w-full rounded-xl bg-autoYellow-400 py-3 text-sm font-bold text-slate-950 hover:bg-autoYellow-500"
                 >
-                  Submit for Verification
+                  Submit Registration
                 </button>
               </form>
             )}
           </section>
         ) : (
-          /* LOGGED-IN VIEW: URGENT ALERTS & ACTIVE RIDE ALWAYS AT TOP */
+          /* LOGGED-IN VIEW */
           <>
-            {/* 1. TOPMOST: Incoming Ride Alert Card (Accept / Reject / Silence) */}
+            {/* 1. TOPMOST: Incoming Ride Alert Card */}
             {pendingRideAlert && (
-              <section className="rounded-2xl border-2 border-amber-400 bg-white p-5 shadow-xl ring-4 ring-amber-300/30">
+              <section className="rounded-2xl border-2 border-amber-400 bg-white p-4 shadow-xl ring-4 ring-amber-300/25">
                 <div className="flex items-center justify-between">
-                  <span className="inline-flex animate-pulse items-center gap-1.5 rounded-full bg-autoYellow-400 px-3 py-1 text-xs font-black text-slate-950">
+                  <span className="inline-flex animate-pulse items-center gap-1.5 rounded-full bg-autoYellow-400 px-3 py-1 text-xs font-extrabold text-slate-950">
                     <Bell className="h-3.5 w-3.5" />
-                    NEW RIDE REQUEST
+                    New Ride Request
                   </span>
-                  <span className="text-xl font-black text-green-700">
-                    ₹{pendingRideAlert.ride.estimated_fare}
+                  <span className="text-sm font-extrabold text-emerald-700">
+                    {pendingRideAlert.ride.distance_km} km
+                    {pendingRideAlert.ride.estimated_fare > 0 &&
+                      ` • Est. ₹${pendingRideAlert.ride.estimated_fare}`}
                   </span>
                 </div>
 
-                <div className="mt-3.5 space-y-2.5 rounded-xl bg-slate-50 p-3.5 text-sm">
-                  <div className="flex items-start gap-2">
-                    <span className="mt-0.5 text-green-600">📍</span>
+                <div className="mt-3 space-y-2.5 rounded-xl bg-slate-50 p-3.5 text-sm">
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500" />
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                        Pickup Area
+                      <p className="text-[11px] font-semibold text-slate-500">
+                        Pickup
                       </p>
                       <p className="font-bold text-slate-900">
                         {pendingRideAlert.ride.pickup_address}
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-start gap-2">
-                    <span className="mt-0.5 text-red-500">🏁</span>
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-sm bg-rose-500" />
                     <div>
-                      <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                        Drop Area
+                      <p className="text-[11px] font-semibold text-slate-500">
+                        Drop
                       </p>
                       <p className="font-bold text-slate-900">
                         {pendingRideAlert.ride.drop_address}
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-xs text-slate-700">
-                    <span>
-                      Trip:{" "}
-                      <strong>{pendingRideAlert.ride.distance_km} km</strong>
-                    </span>
-                    {pendingRideAlert.distanceKm != null && (
+                  <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-xs text-slate-600">
+                    {pendingRideAlert.distanceKm != null ? (
                       <span>
-                        Pickup:{" "}
-                        <strong>
-                          {pendingRideAlert.distanceKm.toFixed(1)} km away
+                        Distance from you:{" "}
+                        <strong className="text-slate-900">
+                          {pendingRideAlert.distanceKm.toFixed(1)} km
                         </strong>
                       </span>
+                    ) : (
+                      <span>Nearby pickup</span>
                     )}
                     <a
                       href={googleMapsPinLink(
@@ -940,82 +935,95 @@ export default function DriverPortalClient({
                       )}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 font-bold text-blue-600 underline"
+                      className="inline-flex items-center gap-1 font-bold text-blue-600 hover:underline"
                     >
-                      Maps <ExternalLink className="h-3 w-3" />
+                      Open Map <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>
                 </div>
 
-                {/* Primary Accept & Reject Controls */}
-                <div className="mt-4 grid grid-cols-3 gap-2">
+                <div className="mt-3.5 grid grid-cols-3 gap-2">
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => handleRejectRide(pendingRideAlert.ride.id)}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-red-50 py-3.5 text-sm font-extrabold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-red-50 py-3.5 text-sm font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
                   >
                     <XCircle className="h-4 w-4" />
-                    Reject
+                    Decline
                   </button>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => handleAcceptRide(pendingRideAlert.ride.id)}
-                    className="col-span-2 flex items-center justify-center gap-2 rounded-xl bg-green-600 py-3.5 text-base font-black text-white shadow-md hover:bg-green-700 disabled:opacity-50"
+                    className="col-span-2 flex items-center justify-center gap-2 rounded-xl bg-emerald-600 py-3.5 text-base font-extrabold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
                   >
                     <CheckCircle2 className="h-5 w-5" />
-                    ACCEPT RIDE
+                    Accept Ride
                   </button>
                 </div>
 
                 <button
                   type="button"
                   onClick={() => setRingMuted((m) => !m)}
-                  className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                  className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium text-slate-500 hover:bg-slate-50"
                 >
-                  <VolumeX className="h-3.5 w-3.5 text-amber-600" />
-                  {ringMuted ? "Unmute Siren" : "Silence Siren Sound"}
+                  <VolumeX className="h-3.5 w-3.5" />
+                  {ringMuted ? "Unmute sound" : "Mute sound"}
                 </button>
               </section>
             )}
 
             {/* 2. TOPMOST: Active Assigned Ride Card */}
             {activeRide && (
-              <section className="rounded-2xl border-2 border-green-500 bg-white p-5 shadow-md">
+              <section className="rounded-2xl border border-emerald-300 bg-white p-4 shadow-md">
                 <div className="flex items-center justify-between">
-                  <span className="rounded-full bg-green-100 px-3 py-1 text-xs font-extrabold text-green-800">
-                    ACTIVE RIDE — PICKUP CUSTOMER
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Active Ride
                   </span>
-                  <span className="text-lg font-black text-green-700">
-                    ₹{activeRide.estimated_fare}
+                  <span className="text-sm font-bold text-slate-700">
+                    {activeRide.distance_km} km
                   </span>
                 </div>
 
-                <div className="mt-3.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                  <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
-                    Customer
-                  </p>
-                  <p className="text-lg font-extrabold text-slate-900">
-                    {activeRide.customer_name}
-                  </p>
-                  {activeRide.customer_phone && (
-                    <p className="mt-0.5 text-sm font-bold text-green-700">
-                      +{activeRide.customer_phone}
-                    </p>
-                  )}
-                  <p className="mt-2 text-xs font-medium text-slate-700">
-                    📍 {activeRide.pickup_address}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    🏁 {activeRide.drop_address} ({activeRide.distance_km} km)
-                  </p>
+                <div className="mt-3 rounded-xl bg-slate-50 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500">
+                        Customer
+                      </p>
+                      <p className="text-base font-extrabold text-slate-900">
+                        {activeRide.customer_name}
+                      </p>
+                    </div>
+                    {activeRide.customer_phone && (
+                      <span className="text-xs font-bold text-emerald-700">
+                        +{activeRide.customer_phone}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-3 space-y-2 border-t border-slate-200 pt-2.5 text-xs">
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                      <span className="font-medium text-slate-800">
+                        {activeRide.pickup_address}
+                      </span>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 h-2 w-2 shrink-0 rounded-sm bg-rose-500" />
+                      <span className="text-slate-600">
+                        {activeRide.drop_address}
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-2">
                   <a
                     href={`tel:+${activeRide.customer_phone}`}
-                    className="flex items-center justify-center gap-1.5 rounded-xl bg-green-600 py-3 text-xs font-bold text-white shadow-sm hover:bg-green-700"
+                    className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-3 text-xs font-bold text-white hover:bg-emerald-700"
                   >
                     <Phone className="h-4 w-4" />
                     Call Customer
@@ -1027,10 +1035,10 @@ export default function DriverPortalClient({
                     )}
                     target="_blank"
                     rel="noreferrer"
-                    className="flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-3 text-xs font-bold text-white shadow-sm hover:bg-blue-700"
+                    className="flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-3 text-xs font-bold text-white hover:bg-blue-700"
                   >
                     <Navigation className="h-4 w-4" />
-                    Navigate Pickup
+                    Navigate
                   </a>
                 </div>
 
@@ -1038,34 +1046,34 @@ export default function DriverPortalClient({
                   type="button"
                   disabled={busy || Boolean(activeRide.driver_arrived_at)}
                   onClick={handleDriverArrived}
-                  className={`mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-bold ${
+                  className={`mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-bold ${
                     activeRide.driver_arrived_at
                       ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                      : "border-emerald-300 bg-emerald-50/60 text-emerald-800 hover:bg-emerald-100"
+                      : "border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100"
                   }`}
                 >
-                  <Bell className="h-4 w-4" />
+                  <MapPin className="h-3.5 w-3.5" />
                   {activeRide.driver_arrived_at
-                    ? "✓ Customer Notified: You Arrived"
-                    : "📍 Tap: I've Reached Pickup"}
+                    ? "Arrival Sent to Customer"
+                    : "I've Arrived at Pickup"}
                 </button>
 
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleCompleteRide}
-                  className="mt-2.5 w-full rounded-xl bg-slate-950 py-3.5 text-sm font-extrabold text-autoYellow-400 shadow-sm hover:bg-slate-900"
+                  className="mt-2.5 w-full rounded-xl bg-slate-950 py-3.5 text-sm font-bold text-autoYellow-400 hover:bg-slate-900"
                 >
-                  🏁 Mark Ride Completed
+                  Complete Ride
                 </button>
               </section>
             )}
 
             {statusBanner && (
               <div
-                className={`rounded-xl border px-4 py-3 text-xs font-semibold ${
+                className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
                   statusBanner.type === "success"
-                    ? "border-green-200 bg-green-50 text-green-800"
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
                     : statusBanner.type === "warning"
                     ? "border-amber-200 bg-amber-50 text-amber-800"
                     : statusBanner.type === "error"
@@ -1077,69 +1085,66 @@ export default function DriverPortalClient({
               </div>
             )}
 
-            {/* 3. Listening Indicator when On-Duty */}
+            {/* 3. Online Listening Status */}
             {!pendingRideAlert &&
               !activeRide &&
               driver.duty_status === "ON_DUTY" && (
-                <div className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-green-300 bg-green-50 p-4 text-center text-xs font-semibold text-green-800">
-                  <AlertTriangle className="h-4 w-4 text-amber-600" />
-                  <span>
-                    On-Duty &amp; Listening — nearby ride requests will pop up
-                    right here at the top!
-                  </span>
+                <div className="flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs font-semibold text-emerald-800">
+                  <Radio className="h-4 w-4 animate-pulse text-emerald-600" />
+                  <span>You are online and ready for nearby rides</span>
                 </div>
               )}
 
-            {/* 4. Wallet, Duty Toggle & GPS Card */}
+            {/* 4. Driver Profile, Wallet & Controls */}
             <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-extrabold text-slate-900">
+                    <h2 className="text-base font-extrabold text-slate-900">
                       {driver.name}
                     </h2>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
                         driver.approval_status === "APPROVED"
-                          ? "bg-green-100 text-green-800"
+                          ? "bg-emerald-50 text-emerald-700"
                           : driver.approval_status === "PENDING"
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-red-100 text-red-800"
+                          ? "bg-amber-50 text-amber-700"
+                          : "bg-red-50 text-red-700"
                       }`}
                     >
-                      {driver.approval_status}
+                      {driver.approval_status === "APPROVED"
+                        ? "Verified"
+                        : driver.approval_status}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-xs font-medium text-slate-500">
-                    <span className="rounded bg-autoYellow-400 px-1.5 py-0.5 font-black text-slate-950">
+                  <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
+                    <span className="rounded bg-autoYellow-400 px-1.5 py-0.5 font-extrabold text-slate-950">
                       {driver.auto_number}
-                    </span>{" "}
-                    • +{driver.phone}
-                  </p>
+                    </span>
+                    <span>+{driver.phone}</span>
+                  </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-right">
-                  <div className="flex items-center justify-end gap-1 text-[11px] font-semibold text-slate-500">
+                <div className="rounded-xl bg-slate-50 px-3 py-2 text-right">
+                  <div className="flex items-center justify-end gap-1 text-[11px] text-slate-500">
                     <Coins className="h-3.5 w-3.5 text-amber-500" />
-                    Wallet (1 Pt = ₹1)
+                    Balance
                   </div>
-                  <div className="text-xl font-black text-slate-900">
+                  <div className="text-lg font-black text-slate-900">
                     {driver.wallet_points} pts
                   </div>
                 </div>
               </div>
 
               <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2 text-xs">
-                <span className="font-medium text-slate-600">
-                  Daily Pass ({todayIST}):
-                </span>
+                <span className="text-slate-600">Daily Pass ({todayIST})</span>
                 {driver.last_deduction_date === todayIST ? (
-                  <span className="font-bold text-green-700">
-                    ✓ Active Today (₹0 extra per ride)
+                  <span className="font-bold text-emerald-700">
+                    Active Today
                   </span>
                 ) : (
                   <span className="font-semibold text-amber-700">
-                    15 pts deducted on first On-Duty
+                    15 pts on Go Online
                   </span>
                 )}
               </div>
@@ -1148,21 +1153,21 @@ export default function DriverPortalClient({
                 <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">
                   <ShieldAlert className="h-4 w-4 shrink-0 text-red-600" />
                   <span>
-                    Verification is {driver.approval_status}. Admin must approve
-                    your DL &amp; RC before you can go On-Duty.
+                    Account status is {driver.approval_status}. Admin approval is
+                    required before going online.
                   </span>
                 </div>
               )}
 
-              {/* Big Go On-Duty / Off-Duty Toggle */}
+              {/* Primary Online / Offline Button */}
               <button
                 type="button"
                 disabled={busy || driver.approval_status !== "APPROVED"}
                 onClick={handleDutyToggle}
-                className={`mt-4 flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-base font-black shadow-sm transition disabled:opacity-50 ${
+                className={`mt-4 flex w-full items-center justify-center gap-2 rounded-2xl py-4 text-base font-extrabold shadow-sm transition disabled:opacity-50 ${
                   driver.duty_status === "ON_DUTY"
-                    ? "bg-green-600 text-white hover:bg-green-700"
-                    : "bg-autoYellow-400 text-slate-950 hover:bg-autoYellow-500"
+                    ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                    : "bg-slate-950 text-autoYellow-400 hover:bg-slate-900"
                 }`}
               >
                 {busy ? (
@@ -1171,43 +1176,43 @@ export default function DriverPortalClient({
                   <Power className="h-5 w-5" />
                 )}
                 {driver.duty_status === "ON_DUTY"
-                  ? "🟢 ON-DUTY (Tap to Go Off-Duty)"
-                  : "🔴 OFF-DUTY (Tap to Go On-Duty)"}
+                  ? "Online — Tap to Go Offline"
+                  : "Offline — Tap to Go Online"}
               </button>
 
-              {/* Audio Alert & GPS Row */}
+              {/* Sound & GPS Row */}
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={enableAlerts}
                   className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold ${
                     pushSubscribed || audioEnabled
-                      ? "border-green-300 bg-green-50 text-green-800"
-                      : "animate-pulse border-amber-400 bg-amber-100 text-amber-950"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "animate-pulse border-amber-300 bg-amber-50 text-amber-900"
                   }`}
                 >
                   <Volume2 className="h-4 w-4 shrink-0" />
                   {pushSubscribed
-                    ? `Push + Siren Ready${wakeLockActive ? " • Awake" : ""}`
+                    ? `Alerts On${wakeLockActive ? " • Awake" : ""}`
                     : audioEnabled
-                    ? `Audio Ready (${notifPermission})`
-                    : "Enable Push & Siren"}
+                    ? "Sound On"
+                    : "Turn On Alerts"}
                 </button>
                 <button
                   type="button"
                   onClick={handleUpdateGps}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
                 >
-                  <MapPin className="h-4 w-4 text-green-600" />
-                  Update Live GPS
+                  <MapPin className="h-4 w-4 text-emerald-600" />
+                  Update GPS
                 </button>
               </div>
 
               {!pushSubscribed && (
-                <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
-                  Tap <strong>Enable Push &amp; Siren</strong> once and allow
-                  Notifications so ride alerts still ring even when your screen
-                  is off or browser is closed.
+                <p className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                  Tap <strong>Turn On Alerts</strong> once and allow
+                  notifications so ride requests still ring when your screen is
+                  off.
                 </p>
               )}
 
@@ -1215,18 +1220,19 @@ export default function DriverPortalClient({
                 <button
                   type="button"
                   onClick={handleInstallApp}
-                  className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-900 py-2.5 text-xs font-bold text-autoYellow-400 hover:bg-slate-800"
+                  className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
                 >
-                  📲 Install Quicker Driver App to Home Screen
+                  <Download className="h-3.5 w-3.5" />
+                  Install Driver App
                 </button>
               )}
 
-              {/* Quick Kozhinjampara Stand Presets */}
-              <div className="mt-3">
-                <p className="mb-1.5 text-[11px] font-semibold text-slate-500">
-                  Quick Stand Location (Used to match nearby customers):
+              {/* Stand Selector */}
+              <div className="mt-3.5 border-t border-slate-100 pt-3">
+                <p className="mb-1.5 text-[11px] font-medium text-slate-500">
+                  Quick Stand Location
                 </p>
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex gap-1.5 overflow-x-auto pb-1">
                   {STAND_PRESETS.map((st) => (
                     <button
                       key={st.code}
@@ -1234,9 +1240,9 @@ export default function DriverPortalClient({
                       onClick={() =>
                         handleSetStandLocation(st.shortLabel, st.lat, st.lng)
                       }
-                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-amber-400 hover:bg-yellow-50"
+                      className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-400 hover:bg-slate-100"
                     >
-                      📍 {st.shortLabel}
+                      {st.shortLabel}
                     </button>
                   ))}
                 </div>

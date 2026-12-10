@@ -83,6 +83,7 @@ export interface DatabaseAdapter {
         | "base_fare"
         | "per_km_fare"
         | "whatsapp_alerts_enabled"
+        | "show_fare_to_customer"
       >
     >
   ): Promise<SystemSettings>;

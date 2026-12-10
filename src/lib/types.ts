@@ -75,6 +75,7 @@ export interface SystemSettings {
   base_fare: number;
   per_km_fare: number;
   whatsapp_alerts_enabled: boolean;
+  show_fare_to_customer: boolean;
   updated_at: string;
 }
 

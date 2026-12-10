@@ -212,6 +212,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         base_fare INTEGER NOT NULL DEFAULT 30,
         per_km_fare INTEGER NOT NULL DEFAULT 15,
         whatsapp_alerts_enabled INTEGER NOT NULL DEFAULT 0,
+        show_fare_to_customer INTEGER NOT NULL DEFAULT 1,
         vapid_public_key TEXT DEFAULT NULL,
         vapid_private_key TEXT DEFAULT NULL,
         updated_at TEXT NOT NULL
@@ -281,6 +282,13 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     } catch {
       // column already exists
     }
+    try {
+      this.db.exec(
+        "ALTER TABLE system_settings ADD COLUMN show_fare_to_customer INTEGER NOT NULL DEFAULT 1;"
+      );
+    } catch {
+      // column already exists
+    }
 
     const now = new Date().toISOString();
     this.db
@@ -304,6 +312,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
       base_fare: Number(row?.base_fare ?? 30),
       per_km_fare: Number(row?.per_km_fare ?? 15),
       whatsapp_alerts_enabled: Boolean(row?.whatsapp_alerts_enabled ?? 0),
+      show_fare_to_customer: Boolean(row?.show_fare_to_customer ?? 1),
       updated_at: String(row?.updated_at ?? new Date().toISOString()),
     };
   }
@@ -317,6 +326,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         | "base_fare"
         | "per_km_fare"
         | "whatsapp_alerts_enabled"
+        | "show_fare_to_customer"
       >
     >
   ): Promise<SystemSettings> {
@@ -329,12 +339,14 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
       per_km_fare: patch.per_km_fare ?? current.per_km_fare,
       whatsapp_alerts_enabled:
         patch.whatsapp_alerts_enabled ?? current.whatsapp_alerts_enabled,
+      show_fare_to_customer:
+        patch.show_fare_to_customer ?? current.show_fare_to_customer,
       updated_at: new Date().toISOString(),
     };
     this.db
       .prepare(
         `UPDATE system_settings
-         SET search_radius_km = ?, daily_deduction_cost = ?, base_fare = ?, per_km_fare = ?, whatsapp_alerts_enabled = ?, updated_at = ?
+         SET search_radius_km = ?, daily_deduction_cost = ?, base_fare = ?, per_km_fare = ?, whatsapp_alerts_enabled = ?, show_fare_to_customer = ?, updated_at = ?
          WHERE id = 1`
       )
       .run(
@@ -343,6 +355,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         next.base_fare,
         next.per_km_fare,
         next.whatsapp_alerts_enabled ? 1 : 0,
+        next.show_fare_to_customer ? 1 : 0,
         next.updated_at
       );
     return { id: 1, ...next };

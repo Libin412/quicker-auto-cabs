@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   CheckCircle2,
+  Clock,
   Crosshair,
+  Download,
   Loader2,
   MapPin,
   Navigation,
@@ -18,6 +20,11 @@ import MapView, { type MapDriverMarker } from "./MapView";
 import { calculateEstimatedFare, haversineDistanceKm } from "@/lib/geo";
 import { STAND_PRESETS } from "@/lib/stands";
 import type { Driver, RideWithDriver, SystemSettings } from "@/lib/types";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
 
 interface SearchResult {
   label: string;
@@ -53,13 +60,9 @@ export default function CustomerBookingClient({
   const [settings, setSettings] = useState<SystemSettings>(initialSettings);
   const [nearbyDrivers, setNearbyDrivers] = useState<MapDriverMarker[]>([]);
 
-  // Customer info (no login required)
+  // Customer details
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
-  const [useOtp, setUseOtp] = useState(false);
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpInput, setOtpInput] = useState("");
-  const [otpVerified, setOtpVerified] = useState(false);
 
   // Location & map state
   const [pickupCoords, setPickupCoords] = useState<[number, number]>([
@@ -88,7 +91,16 @@ export default function CustomerBookingClient({
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
   const [gpsLocked, setGpsLocked] = useState(false);
 
+  // PWA Install
+  const [installPrompt, setInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
+  const [showIosInstallHint, setShowIosInstallHint] = useState(false);
+  const [isIosBrowser, setIsIosBrowser] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(false);
+
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showFare = settings.show_fare_to_customer !== false;
 
   const estimatedFare = useMemo(() => {
     if (!dropCoords || distanceKm <= 0) return 0;
@@ -135,6 +147,44 @@ export default function CustomerBookingClient({
       .then((d) => d.settings && setSettings(d.settings))
       .catch(() => {});
   }, [fetchOnDutyDrivers]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)")?.matches ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+    setIsStandalone(standalone);
+
+    const ua = window.navigator.userAgent || "";
+    const ios = /iPhone|iPad|iPod/i.test(ua);
+    setIsIosBrowser(ios && !standalone);
+
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+    };
+  }, []);
+
+  const handleInstallCustomerApp = async () => {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        setInstallPrompt(null);
+      }
+      return;
+    }
+    if (isIosBrowser) {
+      setShowIosInstallHint((v) => !v);
+    }
+  };
 
   // Reverse geocode pickup when dragged or clicked
   const reverseGeocodePickup = useCallback(async (lat: number, lng: number) => {
@@ -186,27 +236,25 @@ export default function CustomerBookingClient({
     };
   }, [pickupCoords, dropCoords]);
 
-  // Auto-detect GPS button
   const handleDetectGps = () => {
     if (!("geolocation" in navigator)) {
-      setGpsStatus("GPS not supported on this device. Drag the green P pin.");
+      setGpsStatus("GPS unavailable on this device. Drag the green pin.");
       return;
     }
-    setGpsStatus("Detecting GPS...");
+    setGpsStatus("Getting your location...");
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setGpsLocked(true);
-        setGpsStatus("GPS locked!");
+        setGpsStatus("Current location set");
         reverseGeocodePickup(pos.coords.latitude, pos.coords.longitude);
       },
       () => {
-        setGpsStatus("GPS permission denied. Drag the green P pin on map.");
+        setGpsStatus("Location access denied. Select a stand or drag pin.");
       },
       { enableHighAccuracy: true, timeout: 7000 }
     );
   };
 
-  // Destination autocomplete search
   const handleDropSearchChange = (val: string) => {
     setDropQuery(val);
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
@@ -260,7 +308,7 @@ export default function CustomerBookingClient({
     }
   };
 
-  // Subscribe to SSE for active ride updates + polling fallback
+  // Subscribe to SSE for active ride updates + 4s polling fallback
   useEffect(() => {
     if (!activeRide) return;
     const rideId = activeRide.id;
@@ -286,7 +334,6 @@ export default function CustomerBookingClient({
     es.addEventListener("ride:cancelled", handleRideUpdate);
     es.addEventListener("ride:completed", handleRideUpdate);
 
-    // Lightweight 4s fallback poll in case proxy buffers SSE
     const poll = setInterval(async () => {
       try {
         const res = await fetch(`/api/rides/${rideId}`, { cache: "no-store" });
@@ -317,12 +364,8 @@ export default function CustomerBookingClient({
       setErrorMsg("Please enter a valid 10-digit mobile number.");
       return;
     }
-    if (useOtp && !otpVerified) {
-      setErrorMsg("Please verify the 4-digit OTP (demo code: 1234).");
-      return;
-    }
     if (!dropCoords) {
-      setErrorMsg("Please select a destination on the search box or map.");
+      setErrorMsg("Please select your destination.");
       return;
     }
 
@@ -345,7 +388,7 @@ export default function CustomerBookingClient({
       });
       const data = await res.json();
       if (!res.ok) {
-        setErrorMsg(data.error || "Could not book auto.");
+        setErrorMsg(data.error || "Could not book auto. Please try again.");
         return;
       }
       setActiveRide(data.ride);
@@ -375,31 +418,44 @@ export default function CustomerBookingClient({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-10">
-      {/* Mobile-First Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-yellow-500/30 bg-autoYellow-400 px-4 py-3 shadow-sm">
-        <div className="mx-auto flex max-w-xl items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-2xl">🛺</span>
+    <div className="min-h-screen bg-slate-100 pb-8">
+      {/* Clean Mobile Header */}
+      <header className="sticky top-0 z-30 border-b border-yellow-500/20 bg-autoYellow-400 px-4 py-2.5 shadow-sm">
+        <div className="mx-auto flex max-w-lg items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-950 text-sm font-black text-autoYellow-400 shadow-sm">
+              Q
+            </div>
             <div>
-              <h1 className="text-base font-extrabold tracking-tight text-slate-950">
-                Quicker Auto Cabs
+              <h1 className="text-base font-extrabold leading-tight tracking-tight text-slate-950">
+                Quicker Auto
               </h1>
               <p className="text-[11px] font-medium text-slate-800">
-                QR Auto Booking • Zero App
+                Kozhinjampara &amp; Nearby
               </p>
             </div>
           </div>
+
           <nav className="flex items-center gap-1.5 text-xs font-semibold">
+            {!isStandalone && (installPrompt || isIosBrowser) && (
+              <button
+                type="button"
+                onClick={handleInstallCustomerApp}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-950 px-2.5 py-1.5 text-autoYellow-400 shadow-sm hover:bg-slate-800"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Install
+              </button>
+            )}
             <Link
               href="/driver"
-              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-900 hover:bg-slate-900/20"
+              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-950 hover:bg-slate-900/15"
             >
               Driver
             </Link>
             <Link
               href="/admin"
-              className="rounded-lg bg-slate-900 px-2.5 py-1.5 text-white hover:bg-slate-800"
+              className="rounded-lg bg-white/80 px-2.5 py-1.5 text-slate-900 hover:bg-white"
             >
               Admin
             </Link>
@@ -407,19 +463,26 @@ export default function CustomerBookingClient({
         </div>
       </header>
 
-      <main className="mx-auto max-w-xl px-4 pt-4">
-        {initialStand && (
-          <div className="mb-3 flex items-center gap-2 rounded-xl border border-green-200 bg-green-50 px-3 py-2 text-xs font-medium text-green-800">
-            <MapPin className="h-4 w-4 shrink-0 text-green-600" />
+      <main className="mx-auto max-w-lg px-3.5 pt-3">
+        {showIosInstallHint && isIosBrowser && (
+          <div className="mb-3 rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 shadow-sm">
+            To save Quicker Auto on iPhone: tap the <strong>Share</strong> icon
+            in Safari and choose <strong>Add to Home Screen</strong>.
+          </div>
+        )}
+
+        {initialStand && !activeRide && (
+          <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm">
+            <MapPin className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
             <span>
-              QR Stand Detected: <strong>{initialStand}</strong>
+              Pickup point: <strong className="text-slate-900">{initialStand}</strong>
             </span>
           </div>
         )}
 
-        {/* Active Ride Flow: SEARCHING / ACCEPTED / COMPLETED / CANCELLED */}
         {activeRide ? (
-          <section className="space-y-4">
+          /* ACTIVE RIDE STATUS */
+          <section className="space-y-3">
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <MapView
                 center={pickupCoords}
@@ -427,148 +490,149 @@ export default function CustomerBookingClient({
                 drop={[activeRide.drop_lat, activeRide.drop_lng]}
                 polyline={polyline}
                 drivers={nearbyDrivers}
-                className="h-56 w-full"
+                className="h-52 w-full"
               />
             </div>
 
             {activeRide.status === "SEARCHING" && (
-              <div className="rounded-2xl border border-yellow-300 bg-white p-6 text-center shadow-sm">
-                <div className="relative mx-auto mb-5 flex h-24 w-24 items-center justify-center">
-                  <span className="absolute inset-0 animate-radar-ping rounded-full bg-yellow-400/50" />
+              <div className="rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-sm">
+                <div className="relative mx-auto mb-4 flex h-20 w-20 items-center justify-center">
+                  <span className="absolute inset-0 animate-radar-ping rounded-full bg-autoYellow-400/50" />
                   <span
-                    className="absolute inset-2 animate-radar-ping rounded-full bg-green-400/40"
+                    className="absolute inset-2 animate-radar-ping rounded-full bg-emerald-400/35"
                     style={{ animationDelay: "0.6s" }}
                   />
-                  <div className="relative flex h-16 w-16 items-center justify-center rounded-full bg-autoYellow-400 text-3xl shadow-md">
-                    🛺
+                  <div className="relative flex h-12 w-12 items-center justify-center rounded-full bg-slate-950 text-autoYellow-400 shadow-md">
+                    <Navigation className="h-5 w-5" />
                   </div>
                 </div>
-                <h2 className="text-lg font-bold text-slate-900">
-                  Searching for nearest auto...
+
+                <h2 className="text-base font-bold text-slate-900">
+                  {activeRide.notified_driver_ids.length > 0
+                    ? "Connecting to nearest auto..."
+                    : "No drivers available right now"}
                 </h2>
-                <p className="mt-1 text-sm text-slate-600">
-                  {activeRide.notified_driver_ids.length > 0 ? (
-                    <>
-                      Alerted{" "}
-                      <strong className="text-slate-900">nearest</strong> On-Duty
-                      driver (auto-moves to next nearby auto in 20s if not
-                      accepted).
-                    </>
-                  ) : (
-                    <>
-                      No unassigned drivers left in {settings.search_radius_km}{" "}
-                      km right now. Tap Re-Ping Nearby to retry.
-                    </>
-                  )}
+                <p className="mt-1 text-xs text-slate-500">
+                  {activeRide.notified_driver_ids.length > 0
+                    ? "Checking with the closest driver first. Automatically tries the next auto in 20s if busy."
+                    : `No free drivers responded within ${settings.search_radius_km} km.`}
                 </p>
-                <div className="mt-4 rounded-xl bg-slate-50 p-3 text-left text-xs text-slate-600">
-                  <div className="flex justify-between">
-                    <span>Pickup:</span>
-                    <strong className="text-slate-900">
+
+                <div className="mt-4 space-y-2 rounded-xl bg-slate-50 p-3.5 text-left text-xs">
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                    <span className="font-medium text-slate-800">
                       {activeRide.pickup_address}
-                    </strong>
+                    </span>
                   </div>
-                  <div className="mt-1 flex justify-between">
-                    <span>Drop:</span>
-                    <strong className="text-slate-900">
+                  <div className="flex items-start gap-2.5">
+                    <span className="mt-1 h-2 w-2 shrink-0 rounded-sm bg-rose-500" />
+                    <span className="font-medium text-slate-800">
                       {activeRide.drop_address}
-                    </strong>
+                    </span>
                   </div>
-                  <div className="mt-1 flex justify-between">
-                    <span>Est. Fare:</span>
-                    <strong className="text-green-700">
-                      ₹{activeRide.estimated_fare} ({activeRide.distance_km} km)
-                    </strong>
+                  <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-[11px] text-slate-600">
+                    <span>Distance: {activeRide.distance_km} km</span>
+                    {showFare && (
+                      <strong className="text-emerald-700">
+                        Est. ₹{activeRide.estimated_fare}
+                      </strong>
+                    )}
                   </div>
                 </div>
 
-                {activeRide.notified_driver_ids.length === 0 && (
-                  <p className="mt-3 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800">
-                    No On-Duty drivers available right now. Tap Re-Ping Nearby
-                    or retry in a moment.
-                  </p>
-                )}
-
-                <div className="mt-5 flex gap-2">
+                <div className="mt-4 flex gap-2">
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleCancelOrRematch("rematch")}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-3 text-xs font-bold text-slate-700 hover:bg-slate-50"
                   >
-                    <RefreshCw className="h-4 w-4" />
-                    Re-Ping Nearby
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Try Again
                   </button>
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleCancelOrRematch("cancel")}
-                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-red-50 px-4 py-3 text-sm font-semibold text-red-700 hover:bg-red-100"
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-red-50 px-4 py-3 text-xs font-bold text-red-700 hover:bg-red-100"
                   >
-                    <XCircle className="h-4 w-4" />
-                    Cancel Ride
+                    <XCircle className="h-3.5 w-3.5" />
+                    Cancel
                   </button>
                 </div>
               </div>
             )}
 
             {activeRide.status === "ACCEPTED" && activeRide.assigned_driver && (
-              <div className="rounded-2xl border-2 border-green-500 bg-white p-5 shadow-md">
+              <div className="rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm">
                 <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-green-100 px-3 py-1 text-xs font-bold text-green-800">
-                    <CheckCircle2 className="h-4 w-4" />
-                    AUTO CONFIRMED — ON THE WAY
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    Auto Confirmed
                   </span>
-                  <span className="text-sm font-extrabold text-slate-900">
-                    Est. ₹{activeRide.estimated_fare}
-                  </span>
+                  {showFare ? (
+                    <span className="text-sm font-extrabold text-slate-900">
+                      Est. ₹{activeRide.estimated_fare}
+                    </span>
+                  ) : (
+                    <span className="text-xs font-semibold text-slate-500">
+                      {activeRide.distance_km} km trip
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-4 flex items-center justify-between rounded-xl bg-slate-50 p-4">
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                      Your Driver
-                    </p>
-                    <h2 className="text-xl font-extrabold text-slate-900">
-                      {activeRide.assigned_driver.name}
-                    </h2>
-                    <div className="mt-1.5 inline-block rounded-md border-2 border-slate-900 bg-autoYellow-400 px-2.5 py-0.5 text-sm font-black tracking-wider text-slate-950">
-                      {activeRide.assigned_driver.auto_number}
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-full bg-slate-900 text-sm font-bold text-autoYellow-400">
+                      {activeRide.assigned_driver.name
+                        .slice(0, 2)
+                        .toUpperCase()}
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500">
+                        Your Driver
+                      </p>
+                      <h2 className="text-base font-extrabold text-slate-900">
+                        {activeRide.assigned_driver.name}
+                      </h2>
                     </div>
                   </div>
-                  <div className="text-4xl">🛺</div>
+                  <div className="rounded-lg border-2 border-slate-900 bg-autoYellow-400 px-2.5 py-1 text-xs font-black tracking-wide text-slate-950">
+                    {activeRide.assigned_driver.auto_number}
+                  </div>
                 </div>
 
                 {activeRide.driver_arrived_at && (
-                  <div className="mt-3 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
-                    🛺 Your Auto ({activeRide.assigned_driver.auto_number}) has
-                    arrived at the pickup point!
+                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                    Your driver has arrived at the pickup point.
                   </div>
                 )}
 
                 {settings.whatsapp_alerts_enabled && (
-                  <p className="mt-3 flex items-center gap-1.5 text-xs text-green-700">
+                  <p className="mt-3 flex items-center gap-1.5 text-xs text-emerald-700">
                     <ShieldCheck className="h-4 w-4 shrink-0" />
-                    WhatsApp confirmation sent to your mobile number
+                    Booking details sent to your WhatsApp
                   </p>
                 )}
 
-                <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <a
                     href={`tel:+${activeRide.assigned_driver.phone}`}
-                    className="flex items-center justify-center gap-2 rounded-xl bg-autoGreen-500 px-4 py-3.5 text-sm font-bold text-white shadow-sm hover:bg-autoGreen-600"
+                    className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3.5 text-sm font-bold text-white shadow-sm hover:bg-emerald-700"
                   >
                     <Phone className="h-4 w-4" />
-                    Call Driver (+{activeRide.assigned_driver.phone})
+                    Call Driver
                   </a>
                   <button
                     type="button"
                     disabled={submitting}
                     onClick={() => handleCancelOrRematch("rematch")}
-                    className="flex items-center justify-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 text-sm font-bold text-amber-900 hover:bg-amber-100"
+                    className="flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-3.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
                   >
-                    <RefreshCw className="h-4 w-4" />
-                    Cancel / Look for Another Rider
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Find Another Auto
                   </button>
                 </div>
 
@@ -576,9 +640,9 @@ export default function CustomerBookingClient({
                   type="button"
                   disabled={submitting}
                   onClick={() => handleCancelOrRematch("cancel")}
-                  className="mt-2.5 w-full rounded-xl py-2 text-xs font-semibold text-slate-500 hover:bg-slate-100 hover:text-red-600"
+                  className="mt-2.5 w-full rounded-xl py-2 text-xs font-semibold text-slate-400 hover:bg-slate-50 hover:text-red-600"
                 >
-                  Cancel Trip Completely
+                  Cancel Ride
                 </button>
               </div>
             )}
@@ -588,56 +652,61 @@ export default function CustomerBookingClient({
               <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
                 <h2 className="text-lg font-bold text-slate-900">
                   {activeRide.status === "COMPLETED"
-                    ? "🎉 Ride Completed!"
+                    ? "Ride Completed"
                     : "Ride Cancelled"}
                 </h2>
-                <p className="mt-1 text-sm text-slate-600">
+                <p className="mt-1 text-xs text-slate-500">
                   {activeRide.status === "COMPLETED"
-                    ? `Hope you had a smooth ride (${activeRide.distance_km} km • Est. ₹${activeRide.estimated_fare}).`
+                    ? showFare
+                      ? `Trip distance: ${activeRide.distance_km} km • Est. ₹${activeRide.estimated_fare}`
+                      : `Thank you for riding with Quicker Auto (${activeRide.distance_km} km).`
                     : "Your ride request has been cancelled."}
                 </p>
                 <button
                   type="button"
                   onClick={() => setActiveRide(null)}
-                  className="mt-4 w-full rounded-xl bg-autoYellow-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-autoYellow-500"
+                  className="mt-4 w-full rounded-xl bg-slate-950 px-4 py-3.5 text-sm font-bold text-autoYellow-400 hover:bg-slate-900"
                 >
-                  Book Another Auto
+                  Book Another Ride
                 </button>
               </div>
             )}
           </section>
         ) : (
-          /* Booking Form + Live Map */
-          <section className="space-y-4">
-            {/* Map Card */}
-            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          /* BOOKING SCREEN */
+          <section className="space-y-3">
+            {/* Map with clean floating controls */}
+            <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 text-xs">
                 <div className="flex items-center gap-1.5 font-semibold text-slate-700">
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-green-500" />
-                  <span>{nearbyDrivers.length} Autos On-Duty Nearby</span>
+                  <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                  <span>
+                    {nearbyDrivers.length} auto
+                    {nearbyDrivers.length === 1 ? "" : "s"} nearby
+                  </span>
                 </div>
-                <div className="flex rounded-lg bg-slate-100 p-0.5 font-semibold">
+                <div className="flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
                   <button
                     type="button"
                     onClick={() => setMapSelectMode("pickup")}
-                    className={`rounded-md px-2 py-1 ${
+                    className={`rounded-md px-2.5 py-1 transition ${
                       mapSelectMode === "pickup"
-                        ? "bg-white text-green-700 shadow-sm"
-                        : "text-slate-600"
+                        ? "bg-white text-emerald-700 shadow-sm"
+                        : "text-slate-500"
                     }`}
                   >
-                    Set Pickup
+                    Pin Pickup
                   </button>
                   <button
                     type="button"
                     onClick={() => setMapSelectMode("drop")}
-                    className={`rounded-md px-2 py-1 ${
+                    className={`rounded-md px-2.5 py-1 transition ${
                       mapSelectMode === "drop"
-                        ? "bg-white text-red-600 shadow-sm"
-                        : "text-slate-600"
+                        ? "bg-white text-rose-600 shadow-sm"
+                        : "text-slate-500"
                     }`}
                   >
-                    Set Drop
+                    Pin Drop
                   </button>
                 </div>
               </div>
@@ -651,147 +720,153 @@ export default function CustomerBookingClient({
                 draggablePickup={true}
                 onPickupDragEnd={reverseGeocodePickup}
                 onMapClick={handleMapClick}
-                className="h-64 w-full"
+                className="h-52 w-full sm:h-60"
               />
             </div>
 
             <form
               onSubmit={handleBookAuto}
-              className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+              className="space-y-3.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
             >
-              {/* Pickup Row */}
-              <div>
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold uppercase tracking-wide text-green-700">
-                    Pickup Location (Drag Green P Pin)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={handleDetectGps}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
-                      gpsLocked
-                        ? "bg-green-100 text-green-800 ring-1 ring-green-300 hover:bg-green-200"
-                        : "animate-pulse bg-green-600 text-white shadow-md ring-4 ring-green-400/50 hover:bg-green-700"
-                    }`}
-                  >
-                    {!gpsLocked && (
-                      <span className="relative flex h-2.5 w-2.5">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-300 opacity-90" />
-                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-yellow-300" />
-                      </span>
-                    )}
-                    <Crosshair className="h-3.5 w-3.5" />
-                    {gpsLocked ? "GPS Locked ✓" : "Use My GPS"}
-                  </button>
-                </div>
-                <input
-                  type="text"
-                  value={pickupAddress}
-                  onChange={(e) => setPickupAddress(e.target.value)}
-                  className="mt-1.5 w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-medium text-slate-900 focus:border-green-500 focus:outline-none"
-                  placeholder="Enter pickup landmark"
-                />
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {STAND_PRESETS.map((st) => (
+              {/* Route Card (Pickup + Drop connected cleanly) */}
+              <div className="space-y-3">
+                {/* Pickup */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                      Pickup
+                    </span>
                     <button
-                      key={st.code}
                       type="button"
-                      onClick={() => {
-                        setPickupCoords([st.lat, st.lng]);
-                        setPickupAddress(st.name);
-                        setGpsStatus(`Pickup set to ${st.name}`);
-                      }}
-                      className="rounded-full border border-green-200 bg-green-50/70 px-2.5 py-1 text-[11px] font-medium text-green-800 hover:border-green-400 hover:bg-green-100"
+                      onClick={handleDetectGps}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                        gpsLocked
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-300"
+                          : "animate-pulse bg-emerald-600 text-white shadow-sm ring-4 ring-emerald-400/40 hover:bg-emerald-700"
+                      }`}
                     >
-                      📍 {st.shortLabel}
+                      {!gpsLocked && (
+                        <span className="relative flex h-2 w-2">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-300 opacity-90" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-yellow-300" />
+                        </span>
+                      )}
+                      <Crosshair className="h-3 w-3" />
+                      {gpsLocked ? "GPS Set" : "Use My GPS"}
                     </button>
-                  ))}
-                </div>
-                {gpsStatus && (
-                  <p className="mt-1 text-[11px] text-slate-500">{gpsStatus}</p>
-                )}
-              </div>
-
-              {/* Destination Search */}
-              <div className="relative">
-                <label className="text-xs font-bold uppercase tracking-wide text-red-600">
-                  Destination (Search or Tap Map)
-                </label>
-                <div className="relative mt-1.5">
-                  <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  </div>
                   <input
                     type="text"
-                    value={dropQuery}
-                    onChange={(e) => handleDropSearchChange(e.target.value)}
-                    placeholder="Where do you want to go?"
-                    className="w-full rounded-xl border border-slate-300 py-2.5 pl-9 pr-9 text-sm font-medium text-slate-900 focus:border-slate-900 focus:outline-none"
+                    value={pickupAddress}
+                    onChange={(e) => setPickupAddress(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm font-medium text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
+                    placeholder="Pickup location"
                   />
-                  {isSearchingPlace && (
-                    <Loader2 className="absolute right-3 top-3 h-4 w-4 animate-spin text-slate-400" />
+                  {gpsStatus && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {gpsStatus}
+                    </p>
                   )}
+                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+                    {STAND_PRESETS.map((st) => (
+                      <button
+                        key={st.code}
+                        type="button"
+                        onClick={() => {
+                          setPickupCoords([st.lat, st.lng]);
+                          setPickupAddress(st.name);
+                          setGpsStatus(`Pickup: ${st.name}`);
+                        }}
+                        className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-400 hover:bg-slate-100"
+                      >
+                        {st.shortLabel}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                {searchResults.length > 0 && (
-                  <ul className="absolute z-20 mt-1 max-h-48 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg">
-                    {searchResults.map((item, idx) => (
-                      <li key={idx}>
-                        <button
-                          type="button"
-                          onClick={() => selectDropPlace(item)}
-                          className="flex w-full items-start gap-2 border-b border-slate-100 px-3 py-2.5 text-left text-xs text-slate-700 hover:bg-yellow-50"
-                        >
-                          <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-500" />
-                          <span>{item.label}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                {/* Drop */}
+                <div className="relative border-t border-slate-100 pt-3">
+                  <span className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                    <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" />
+                    Destination
+                  </span>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <input
+                      type="text"
+                      value={dropQuery}
+                      onChange={(e) => handleDropSearchChange(e.target.value)}
+                      placeholder="Where are you going?"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-9 text-sm font-medium text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
+                    />
+                    {isSearchingPlace && (
+                      <Loader2 className="absolute right-3 top-3 h-4 w-4 animate-spin text-slate-400" />
+                    )}
+                  </div>
 
-                {/* Quick Pop Chips */}
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {POPULAR_DROPS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      onClick={() => selectDropPlace(p)}
-                      className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-yellow-400 hover:bg-yellow-50"
-                    >
-                      {p.label.split(",")[0]}
-                    </button>
-                  ))}
+                  {searchResults.length > 0 && (
+                    <ul className="absolute z-20 mt-1 max-h-48 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+                      {searchResults.map((item, idx) => (
+                        <li key={idx}>
+                          <button
+                            type="button"
+                            onClick={() => selectDropPlace(item)}
+                            className="flex w-full items-start gap-2 border-b border-slate-100 px-3 py-2.5 text-left text-xs text-slate-700 hover:bg-slate-50"
+                          >
+                            <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-500" />
+                            <span>{item.label}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+                    {POPULAR_DROPS.map((p) => (
+                      <button
+                        key={p.label}
+                        type="button"
+                        onClick={() => selectDropPlace(p)}
+                        className="shrink-0 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:border-slate-400 hover:bg-slate-50"
+                      >
+                        {p.label.split(",")[0]}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              {/* Fare Estimate Strip */}
+              {/* Distance & Optional Fare Summary */}
               {dropCoords && (
-                <div className="flex items-center justify-between rounded-xl border border-yellow-300 bg-yellow-50 px-4 py-3">
-                  <div className="flex items-center gap-2.5">
-                    <Navigation className="h-5 w-5 text-slate-800" />
-                    <div>
-                      <p className="text-xs font-semibold text-slate-600">
-                        Est. Distance &amp; Time
-                      </p>
-                      <p className="text-sm font-bold text-slate-900">
-                        {distanceKm.toFixed(1)} km • ~{durationMin} mins
-                      </p>
+                <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="flex items-center gap-2 text-xs text-slate-700">
+                    <Clock className="h-4 w-4 text-slate-500" />
+                    <span>
+                      <strong className="text-slate-900">
+                        {distanceKm.toFixed(1)} km
+                      </strong>{" "}
+                      • ~{durationMin} mins
+                    </span>
+                  </div>
+                  {showFare && (
+                    <div className="text-right">
+                      <span className="text-[11px] text-slate-500">
+                        Est. Fare{" "}
+                      </span>
+                      <span className="text-base font-extrabold text-emerald-700">
+                        ₹{estimatedFare}
+                      </span>
                     </div>
-                  </div>
-                  <div className="text-right">
-                    <p className="text-xs font-semibold text-slate-600">
-                      Approx. Fare
-                    </p>
-                    <p className="text-xl font-black text-green-700">
-                      ₹{estimatedFare}
-                    </p>
-                  </div>
+                  )}
                 </div>
               )}
 
-              {/* Quick Rider Details */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {/* Rider Details */}
+              <div className="grid grid-cols-1 gap-2.5 border-t border-slate-100 pt-3 sm:grid-cols-2">
                 <div>
-                  <label className="text-xs font-bold text-slate-700">
+                  <label className="text-[11px] font-semibold text-slate-600">
                     Your Name
                   </label>
                   <input
@@ -799,89 +874,27 @@ export default function CustomerBookingClient({
                     required
                     value={customerName}
                     onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="e.g. Ananya"
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                    placeholder="Enter name"
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-bold text-slate-700">
-                    Mobile Number (WhatsApp)
+                  <label className="text-[11px] font-semibold text-slate-600">
+                    Mobile Number
                   </label>
                   <input
                     type="tel"
                     required
                     value={customerPhone}
                     onChange={(e) => setCustomerPhone(e.target.value)}
-                    placeholder="10-digit mobile"
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                    placeholder="10-digit number"
+                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
                   />
                 </div>
               </div>
 
-              {/* Optional Simple OTP Verification */}
-              <div className="rounded-xl bg-slate-50 px-3 py-2 text-xs">
-                <label className="flex cursor-pointer items-center justify-between">
-                  <span className="font-medium text-slate-700">
-                    Verify Mobile via Simple OTP (Optional)
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={useOtp}
-                    onChange={(e) => {
-                      setUseOtp(e.target.checked);
-                      setOtpVerified(false);
-                      setOtpSent(false);
-                    }}
-                    className="h-4 w-4 accent-green-600"
-                  />
-                </label>
-                {useOtp && (
-                  <div className="mt-2 flex items-center gap-2">
-                    {!otpSent ? (
-                      <button
-                        type="button"
-                        onClick={() => setOtpSent(true)}
-                        className="rounded-lg bg-slate-900 px-3 py-1.5 font-semibold text-white"
-                      >
-                        Send OTP
-                      </button>
-                    ) : otpVerified ? (
-                      <span className="font-bold text-green-700">
-                        ✓ Mobile Verified
-                      </span>
-                    ) : (
-                      <>
-                        <input
-                          type="text"
-                          value={otpInput}
-                          onChange={(e) => setOtpInput(e.target.value)}
-                          placeholder="Enter 1234"
-                          className="w-28 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (otpInput.trim() === "1234") {
-                              setOtpVerified(true);
-                            } else {
-                              setErrorMsg("Demo OTP is 1234");
-                            }
-                          }}
-                          className="rounded-lg bg-green-600 px-3 py-1.5 font-semibold text-white"
-                        >
-                          Verify
-                        </button>
-                        <span className="text-[11px] text-slate-500">
-                          Demo OTP: 1234
-                        </span>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {errorMsg && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
                   {errorMsg}
                 </div>
               )}
@@ -889,15 +902,15 @@ export default function CustomerBookingClient({
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-5 py-4 text-base font-extrabold text-autoYellow-400 shadow-md transition hover:bg-slate-900 disabled:opacity-60"
+                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-950 px-5 py-4 text-base font-bold text-autoYellow-400 shadow-sm transition hover:bg-slate-900 disabled:opacity-60"
               >
                 {submitting ? (
                   <>
                     <Loader2 className="h-5 w-5 animate-spin" />
-                    Broadcasting to Nearby Autos...
+                    Finding Auto...
                   </>
                 ) : (
-                  <>🛺 Book Auto Now</>
+                  "Book Auto"
                 )}
               </button>
             </form>

@@ -60,6 +60,7 @@ export default function AdminDashboardClient({
     base_fare: 30,
     per_km_fare: 15,
     whatsapp_alerts_enabled: false,
+    show_fare_to_customer: true,
     updated_at: "",
   });
 
@@ -279,6 +280,7 @@ export default function AdminDashboardClient({
         base_fare: Number(settings.base_fare),
         per_km_fare: Number(settings.per_km_fare),
         whatsapp_alerts_enabled: Boolean(settings.whatsapp_alerts_enabled),
+        show_fare_to_customer: Boolean(settings.show_fare_to_customer),
       }),
     });
     if (res.ok) {
@@ -1189,6 +1191,30 @@ export default function AdminDashboardClient({
                     className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                   />
                 </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <label className="flex cursor-pointer items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">
+                      Show Estimated Fare to Customers
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Turn OFF if fares are fixed/agreed directly with the
+                      driver (only distance &amp; time will be shown)
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.show_fare_to_customer)}
+                    onChange={(e) =>
+                      setSettings((s) => ({
+                        ...s,
+                        show_fare_to_customer: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 accent-green-600"
+                  />
+                </label>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <label className="flex cursor-pointer items-center justify-between gap-3">

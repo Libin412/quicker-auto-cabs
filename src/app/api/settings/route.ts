@@ -25,6 +25,7 @@ export async function PATCH(request: Request) {
     base_fare?: number;
     per_km_fare?: number;
     whatsapp_alerts_enabled?: boolean;
+    show_fare_to_customer?: boolean;
   } = {};
 
   if (typeof body.search_radius_km === "number" && body.search_radius_km > 0) {
@@ -44,6 +45,9 @@ export async function PATCH(request: Request) {
   }
   if (typeof body.whatsapp_alerts_enabled === "boolean") {
     patch.whatsapp_alerts_enabled = body.whatsapp_alerts_enabled;
+  }
+  if (typeof body.show_fare_to_customer === "boolean") {
+    patch.show_fare_to_customer = body.show_fare_to_customer;
   }
 
   const db = await getDb();
