@@ -1,13 +1,16 @@
 import { Pool, type PoolClient } from "pg";
+import * as webpush from "web-push";
 import { getBoundingBox, haversineDistanceKm, normalizePhone } from "../geo";
 import type {
   ApprovalStatus,
   Driver,
+  DriverPushSubscription,
   DriverWithDistance,
   Ride,
   RideStatus,
   RideWithDriver,
   SystemSettings,
+  VapidKeyPair,
   WalletTransaction,
   WalletTxType,
   WhatsAppLog,
@@ -18,6 +21,7 @@ import type {
   CreateRideInput,
   DatabaseAdapter,
   DutyToggleResult,
+  EscalateRideResult,
 } from "./types";
 
 function mapDriver(row: Record<string, unknown>): Driver {
@@ -68,6 +72,9 @@ function mapRide(row: Record<string, unknown>): Ride {
     notified_driver_ids: notified,
     excluded_driver_ids: excluded,
     created_at: new Date(String(row.created_at)).toISOString(),
+    last_alerted_at: row.last_alerted_at
+      ? new Date(String(row.last_alerted_at)).toISOString()
+      : null,
     accepted_at: row.accepted_at
       ? new Date(String(row.accepted_at)).toISOString()
       : null,
@@ -146,11 +153,13 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         notified_driver_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
         excluded_driver_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_alerted_at TIMESTAMPTZ DEFAULT NOW(),
         accepted_at TIMESTAMPTZ DEFAULT NULL,
         driver_arrived_at TIMESTAMPTZ DEFAULT NULL,
         completed_at TIMESTAMPTZ DEFAULT NULL
       );
       ALTER TABLE rides ADD COLUMN IF NOT EXISTS driver_arrived_at TIMESTAMPTZ DEFAULT NULL;
+      ALTER TABLE rides ADD COLUMN IF NOT EXISTS last_alerted_at TIMESTAMPTZ DEFAULT NOW();
 
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -168,10 +177,26 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         base_fare INTEGER NOT NULL DEFAULT 30,
         per_km_fare INTEGER NOT NULL DEFAULT 15,
         whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        vapid_public_key TEXT DEFAULT NULL,
+        vapid_private_key TEXT DEFAULT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS vapid_public_key TEXT DEFAULT NULL;
+      ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS vapid_private_key TEXT DEFAULT NULL;
       INSERT INTO system_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        driver_id UUID NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_subs_driver
+        ON push_subscriptions (driver_id);
 
       CREATE TABLE IF NOT EXISTS whatsapp_logs (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -604,8 +629,8 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       `INSERT INTO rides (
         customer_name, customer_phone, pickup_address, pickup_lat, pickup_lng,
         drop_address, drop_lat, drop_lng, distance_km, estimated_fare,
-        status, notified_driver_ids
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'SEARCHING', $11::jsonb)
+        status, notified_driver_ids, last_alerted_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'SEARCHING', $11::jsonb, NOW())
       RETURNING *`,
       [
         input.customer_name.trim(),
@@ -759,6 +784,58 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
     return updated ? this.getRideById(rideId) : null;
   }
 
+  async escalateRideAtomic(
+    rideId: string,
+    nextDriverIds: string[],
+    onlyIfAlertedBeforeIso?: string
+  ): Promise<EscalateRideResult> {
+    await this.init();
+    return this.withTx(async (client) => {
+      const { rows } = await client.query(
+        "SELECT * FROM rides WHERE id = $1 FOR UPDATE",
+        [rideId]
+      );
+      if (!rows[0] || rows[0].status !== "SEARCHING") {
+        return { escalated: false, timedOutDriverIds: [], ride: null };
+      }
+
+      const current = mapRide(rows[0]);
+      const lastAlerted = current.last_alerted_at || current.created_at;
+      if (onlyIfAlertedBeforeIso && lastAlerted > onlyIfAlertedBeforeIso) {
+        return {
+          escalated: false,
+          timedOutDriverIds: [],
+          ride: await this.hydrateRide(rows[0]),
+        };
+      }
+
+      const timedOutDriverIds = [...current.notified_driver_ids];
+      const excluded = new Set(current.excluded_driver_ids);
+      for (const id of timedOutDriverIds) {
+        excluded.add(id);
+      }
+
+      const upd = await client.query(
+        `UPDATE rides
+         SET notified_driver_ids = $1::jsonb,
+             excluded_driver_ids = $2::jsonb,
+             last_alerted_at = NOW()
+         WHERE id = $3 AND status = 'SEARCHING'
+         RETURNING *`,
+        [
+          JSON.stringify(nextDriverIds),
+          JSON.stringify(Array.from(excluded)),
+          rideId,
+        ]
+      );
+      return {
+        escalated: true,
+        timedOutDriverIds,
+        ride: upd.rows[0] ? await this.hydrateRide(upd.rows[0]) : null,
+      };
+    });
+  }
+
   async cancelRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
     await this.pool.query(
@@ -771,7 +848,8 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
   async reopenRideSearch(
     rideId: string,
     excludeDriverId: string | null,
-    notifiedDriverIds: string[]
+    notifiedDriverIds: string[],
+    resetExcluded = false
   ): Promise<RideWithDriver | null> {
     await this.init();
     await this.withTx(async (client) => {
@@ -781,7 +859,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       );
       if (!rows[0]) return;
       const current = mapRide(rows[0]);
-      const excluded = [...current.excluded_driver_ids];
+      const excluded = resetExcluded ? [] : [...current.excluded_driver_ids];
       if (excludeDriverId && !excluded.includes(excludeDriverId)) {
         excluded.push(excludeDriverId);
       }
@@ -791,6 +869,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
              assigned_driver_id = NULL,
              accepted_at = NULL,
              driver_arrived_at = NULL,
+             last_alerted_at = NOW(),
              excluded_driver_ids = $1::jsonb,
              notified_driver_ids = $2::jsonb
          WHERE id = $3`,
@@ -870,6 +949,83 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       payload_json: (r.payload_json as Record<string, unknown>) ?? {},
       created_at: new Date(String(r.created_at)).toISOString(),
     }));
+  }
+
+  async getOrCreateVapidKeys(): Promise<VapidKeyPair> {
+    if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+      return {
+        publicKey: process.env.VAPID_PUBLIC_KEY,
+        privateKey: process.env.VAPID_PRIVATE_KEY,
+      };
+    }
+    await this.init();
+    const { rows } = await this.pool.query(
+      "SELECT vapid_public_key, vapid_private_key FROM system_settings WHERE id = 1"
+    );
+    if (rows[0]?.vapid_public_key && rows[0]?.vapid_private_key) {
+      return {
+        publicKey: String(rows[0].vapid_public_key),
+        privateKey: String(rows[0].vapid_private_key),
+      };
+    }
+    const keys = webpush.generateVAPIDKeys();
+    await this.pool.query(
+      `UPDATE system_settings
+       SET vapid_public_key = COALESCE(vapid_public_key, $1),
+           vapid_private_key = COALESCE(vapid_private_key, $2)
+       WHERE id = 1`,
+      [keys.publicKey, keys.privateKey]
+    );
+    const check = await this.pool.query(
+      "SELECT vapid_public_key, vapid_private_key FROM system_settings WHERE id = 1"
+    );
+    return {
+      publicKey: String(check.rows[0]?.vapid_public_key || keys.publicKey),
+      privateKey: String(check.rows[0]?.vapid_private_key || keys.privateKey),
+    };
+  }
+
+  async saveDriverPushSubscription(
+    driverId: string,
+    sub: { endpoint: string; p256dh: string; auth: string }
+  ): Promise<void> {
+    await this.init();
+    await this.pool.query(
+      `INSERT INTO push_subscriptions (driver_id, endpoint, p256dh, auth)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (endpoint) DO UPDATE SET
+         driver_id = EXCLUDED.driver_id,
+         p256dh = EXCLUDED.p256dh,
+         auth = EXCLUDED.auth,
+         updated_at = NOW()`,
+      [driverId, sub.endpoint, sub.p256dh, sub.auth]
+    );
+  }
+
+  async listDriverPushSubscriptions(
+    driverIds: string[]
+  ): Promise<DriverPushSubscription[]> {
+    if (driverIds.length === 0) return [];
+    await this.init();
+    const { rows } = await this.pool.query(
+      "SELECT * FROM push_subscriptions WHERE driver_id = ANY($1::uuid[])",
+      [driverIds]
+    );
+    return rows.map((r) => ({
+      id: String(r.id),
+      driver_id: String(r.driver_id),
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+  }
+
+  async deletePushSubscriptionByEndpoint(endpoint: string): Promise<void> {
+    await this.init();
+    await this.pool.query("DELETE FROM push_subscriptions WHERE endpoint = $1", [
+      endpoint,
+    ]);
   }
 
   async countDrivers(): Promise<number> {

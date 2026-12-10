@@ -14,6 +14,7 @@ import {
 } from "../src/lib/privacy";
 import {
   createAndBroadcastRide,
+  escalateRideToNextDriver,
   handleAcceptRide,
   handleCancelOrRebroadcastRide,
 } from "../src/lib/services/dispatch";
@@ -101,7 +102,9 @@ test("Atomic First-Come-First-Serve concurrency lock prevents double-accept", as
   });
 
   assert.equal(ride.status, "SEARCHING");
-  assert.ok(notifiedDrivers.length >= 2);
+  // Closest-first sequential dispatch alerts ONLY the #1 closest driver first
+  assert.equal(notifiedDrivers.length, 1);
+  assert.equal(notifiedDrivers[0].id, ramesh.id);
 
   // Simulate both drivers clicking Accept Ride concurrently
   const [res1, res2] = await Promise.all([
@@ -259,13 +262,13 @@ test("Driver PIN auth, customer phone redaction, arrival ping, and short QR code
   assert.equal(getStandByCode("2")?.name, "Athani Hospital");
 });
 
-test("Driver can reject an incoming ride without cancelling it for other nearby drivers", async () => {
+test("Closest-first sequential dispatch escalates to next nearby driver on reject or timeout", async () => {
   const db = await setupFreshTestDb();
   const ramesh = await db.getDriverByPhone("919845011101");
   const suresh = await db.getDriverByPhone("919845011102");
   assert.ok(ramesh && suresh);
 
-  const { ride } = await createAndBroadcastRide(db, {
+  const { ride, notifiedDrivers } = await createAndBroadcastRide(db, {
     customer_name: "Priya",
     customer_phone: "9876500001",
     pickup_address: "Kozhinjampara Bus Stand",
@@ -276,13 +279,56 @@ test("Driver can reject an incoming ride without cancelling it for other nearby 
     drop_lng: 76.8169,
   });
 
-  assert.ok(ride.notified_driver_ids.includes(ramesh.id));
-  assert.ok(ride.notified_driver_ids.includes(suresh.id));
+  // Only #1 closest (Ramesh at Kozhinjampara Stand) is alerted first; Suresh is not alerted yet
+  assert.equal(notifiedDrivers.length, 1);
+  assert.equal(ride.notified_driver_ids.includes(ramesh.id), true);
+  assert.equal(ride.notified_driver_ids.includes(suresh.id), false);
 
+  // When Ramesh rejects, escalating immediately notifies #2 closest (Suresh)
   const afterReject = await db.rejectRideByDriver(ride.id, ramesh.id);
   assert.ok(afterReject);
-  assert.equal(afterReject.status, "SEARCHING");
-  assert.equal(afterReject.notified_driver_ids.includes(ramesh.id), false);
   assert.equal(afterReject.excluded_driver_ids.includes(ramesh.id), true);
-  assert.equal(afterReject.notified_driver_ids.includes(suresh.id), true);
+
+  const escalated = await escalateRideToNextDriver(db, ride.id);
+  assert.ok(escalated);
+  assert.equal(escalated.status, "SEARCHING");
+  assert.deepEqual(escalated.notified_driver_ids, [suresh.id]);
+  assert.equal(escalated.excluded_driver_ids.includes(ramesh.id), true);
+
+  // Timeout escalation moves Suresh out when no more candidates remain
+  const timedOut = await escalateRideToNextDriver(db, ride.id, {
+    onlyIfTimedOut: true,
+    timeoutMs: 0,
+  });
+  assert.ok(timedOut);
+  assert.deepEqual(timedOut.notified_driver_ids, []);
+  assert.equal(timedOut.excluded_driver_ids.includes(suresh.id), true);
+});
+
+test("VAPID keys persist and driver push subscriptions save, list, and delete cleanly", async () => {
+  const db = await setupFreshTestDb();
+  const ramesh = await db.getDriverByPhone("919845011101");
+  assert.ok(ramesh);
+
+  const keys1 = await db.getOrCreateVapidKeys();
+  const keys2 = await db.getOrCreateVapidKeys();
+  assert.ok(keys1.publicKey.length > 20);
+  assert.ok(keys1.privateKey.length > 20);
+  assert.equal(keys1.publicKey, keys2.publicKey);
+  assert.equal(keys1.privateKey, keys2.privateKey);
+
+  const endpoint = "https://fcm.googleapis.com/fcm/send/test-endpoint-123";
+  await db.saveDriverPushSubscription(ramesh.id, {
+    endpoint,
+    p256dh: "test-p256dh-key",
+    auth: "test-auth-secret",
+  });
+
+  const subs = await db.listDriverPushSubscriptions([ramesh.id]);
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].endpoint, endpoint);
+
+  await db.deletePushSubscriptionByEndpoint(endpoint);
+  const afterDelete = await db.listDriverPushSubscriptions([ramesh.id]);
+  assert.equal(afterDelete.length, 0);
 });

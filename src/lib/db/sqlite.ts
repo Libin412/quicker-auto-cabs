@@ -2,15 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import * as webpush from "web-push";
 import { getBoundingBox, haversineDistanceKm, normalizePhone } from "../geo";
 import type {
   ApprovalStatus,
   Driver,
+  DriverPushSubscription,
   DriverWithDistance,
   Ride,
   RideStatus,
   RideWithDriver,
   SystemSettings,
+  VapidKeyPair,
   WalletTransaction,
   WalletTxType,
   WhatsAppLog,
@@ -21,6 +24,7 @@ import type {
   CreateRideInput,
   DatabaseAdapter,
   DutyToggleResult,
+  EscalateRideResult,
 } from "./types";
 
 const require = createRequire(import.meta.url);
@@ -95,6 +99,8 @@ function mapRide(row: Record<string, unknown>): Ride {
     notified_driver_ids: parseJsonArray(row.notified_driver_ids),
     excluded_driver_ids: parseJsonArray(row.excluded_driver_ids),
     created_at: String(row.created_at),
+    last_alerted_at:
+      row.last_alerted_at == null ? null : String(row.last_alerted_at),
     accepted_at: row.accepted_at == null ? null : String(row.accepted_at),
     driver_arrived_at:
       row.driver_arrived_at == null ? null : String(row.driver_arrived_at),
@@ -178,6 +184,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         notified_driver_ids TEXT NOT NULL DEFAULT '[]',
         excluded_driver_ids TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
+        last_alerted_at TEXT DEFAULT NULL,
         accepted_at TEXT DEFAULT NULL,
         driver_arrived_at TEXT DEFAULT NULL,
         completed_at TEXT DEFAULT NULL
@@ -205,8 +212,23 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         base_fare INTEGER NOT NULL DEFAULT 30,
         per_km_fare INTEGER NOT NULL DEFAULT 15,
         whatsapp_alerts_enabled INTEGER NOT NULL DEFAULT 0,
+        vapid_public_key TEXT DEFAULT NULL,
+        vapid_private_key TEXT DEFAULT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id TEXT PRIMARY KEY,
+        driver_id TEXT NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_push_subs_driver
+        ON push_subscriptions (driver_id);
 
       CREATE TABLE IF NOT EXISTS whatsapp_logs (
         id TEXT PRIMARY KEY,
@@ -234,6 +256,27 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     try {
       this.db.exec(
         "ALTER TABLE rides ADD COLUMN driver_arrived_at TEXT DEFAULT NULL;"
+      );
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(
+        "ALTER TABLE rides ADD COLUMN last_alerted_at TEXT DEFAULT NULL;"
+      );
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(
+        "ALTER TABLE system_settings ADD COLUMN vapid_public_key TEXT DEFAULT NULL;"
+      );
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec(
+        "ALTER TABLE system_settings ADD COLUMN vapid_private_key TEXT DEFAULT NULL;"
       );
     } catch {
       // column already exists
@@ -730,8 +773,8 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
           drop_address, drop_lat, drop_lng,
           distance_km, estimated_fare, status,
           assigned_driver_id, notified_driver_ids, excluded_driver_ids,
-          created_at, accepted_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SEARCHING', NULL, ?, '[]', ?, NULL, NULL)`
+          created_at, last_alerted_at, accepted_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SEARCHING', NULL, ?, '[]', ?, ?, NULL, NULL)`
       )
       .run(
         id,
@@ -746,6 +789,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         input.distance_km,
         input.estimated_fare,
         JSON.stringify(input.notified_driver_ids ?? []),
+        now,
         now
       );
     const created = await this.getRideById(id);
@@ -891,6 +935,61 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     return updated ? this.getRideById(rideId) : null;
   }
 
+  async escalateRideAtomic(
+    rideId: string,
+    nextDriverIds: string[],
+    onlyIfAlertedBeforeIso?: string
+  ): Promise<EscalateRideResult> {
+    await this.init();
+    return this.runTransaction(() => {
+      const row = this.db
+        .prepare("SELECT * FROM rides WHERE id = ?")
+        .get(rideId);
+      if (!row || row.status !== "SEARCHING") {
+        return { escalated: false, timedOutDriverIds: [], ride: null };
+      }
+      const lastAlerted = String(row.last_alerted_at || row.created_at);
+      if (onlyIfAlertedBeforeIso && lastAlerted > onlyIfAlertedBeforeIso) {
+        return {
+          escalated: false,
+          timedOutDriverIds: [],
+          ride: this.hydrateRide(row),
+        };
+      }
+
+      const timedOutDriverIds = parseJsonArray(row.notified_driver_ids);
+      const excluded = new Set(parseJsonArray(row.excluded_driver_ids));
+      for (const id of timedOutDriverIds) {
+        excluded.add(id);
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE rides
+           SET notified_driver_ids = ?,
+               excluded_driver_ids = ?,
+               last_alerted_at = ?
+           WHERE id = ? AND status = 'SEARCHING'`
+        )
+        .run(
+          JSON.stringify(nextDriverIds),
+          JSON.stringify(Array.from(excluded)),
+          now,
+          rideId
+        );
+      return {
+        escalated: true,
+        timedOutDriverIds,
+        ride: this.getRideByIdSync(rideId),
+      };
+    });
+  }
+
+  private getRideByIdSync(id: string): RideWithDriver | null {
+    const row = this.db.prepare("SELECT * FROM rides WHERE id = ?").get(id);
+    return row ? this.hydrateRide(row) : null;
+  }
+
   async cancelRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
     this.db
@@ -904,7 +1003,8 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
   async reopenRideSearch(
     rideId: string,
     excludeDriverId: string | null,
-    notifiedDriverIds: string[]
+    notifiedDriverIds: string[],
+    resetExcluded = false
   ): Promise<RideWithDriver | null> {
     await this.init();
     this.runTransaction(() => {
@@ -912,10 +1012,13 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         .prepare("SELECT * FROM rides WHERE id = ?")
         .get(rideId);
       if (!row) return;
-      const excluded = parseJsonArray(row.excluded_driver_ids);
+      const excluded = resetExcluded
+        ? []
+        : parseJsonArray(row.excluded_driver_ids);
       if (excludeDriverId && !excluded.includes(excludeDriverId)) {
         excluded.push(excludeDriverId);
       }
+      const now = new Date().toISOString();
       this.db
         .prepare(
           `UPDATE rides
@@ -923,11 +1026,13 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
                assigned_driver_id = NULL,
                accepted_at = NULL,
                driver_arrived_at = NULL,
+               last_alerted_at = ?,
                excluded_driver_ids = ?,
                notified_driver_ids = ?
            WHERE id = ?`
         )
         .run(
+          now,
           JSON.stringify(excluded),
           JSON.stringify(notifiedDriverIds),
           rideId
@@ -1014,6 +1119,82 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
       payload_json: parseJsonObj(r.payload_json),
       created_at: String(r.created_at),
     }));
+  }
+
+  async getOrCreateVapidKeys(): Promise<VapidKeyPair> {
+    if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+      return {
+        publicKey: process.env.VAPID_PUBLIC_KEY,
+        privateKey: process.env.VAPID_PRIVATE_KEY,
+      };
+    }
+    await this.init();
+    const row = this.db
+      .prepare(
+        "SELECT vapid_public_key, vapid_private_key FROM system_settings WHERE id = 1"
+      )
+      .get();
+    if (row?.vapid_public_key && row?.vapid_private_key) {
+      return {
+        publicKey: String(row.vapid_public_key),
+        privateKey: String(row.vapid_private_key),
+      };
+    }
+    const keys = webpush.generateVAPIDKeys();
+    this.db
+      .prepare(
+        "UPDATE system_settings SET vapid_public_key = ?, vapid_private_key = ? WHERE id = 1"
+      )
+      .run(keys.publicKey, keys.privateKey);
+    return keys;
+  }
+
+  async saveDriverPushSubscription(
+    driverId: string,
+    sub: { endpoint: string; p256dh: string; auth: string }
+  ): Promise<void> {
+    await this.init();
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (id, driver_id, endpoint, p256dh, auth, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           driver_id = excluded.driver_id,
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           updated_at = excluded.updated_at`
+      )
+      .run(id, driverId, sub.endpoint, sub.p256dh, sub.auth, now, now);
+  }
+
+  async listDriverPushSubscriptions(
+    driverIds: string[]
+  ): Promise<DriverPushSubscription[]> {
+    if (driverIds.length === 0) return [];
+    await this.init();
+    const placeholders = driverIds.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM push_subscriptions WHERE driver_id IN (${placeholders})`
+      )
+      .all(...driverIds);
+    return rows.map((r) => ({
+      id: String(r.id),
+      driver_id: String(r.driver_id),
+      endpoint: String(r.endpoint),
+      p256dh: String(r.p256dh),
+      auth: String(r.auth),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  async deletePushSubscriptionByEndpoint(endpoint: string): Promise<void> {
+    await this.init();
+    this.db
+      .prepare("DELETE FROM push_subscriptions WHERE endpoint = ?")
+      .run(endpoint);
   }
 
   async countDrivers(): Promise<number> {

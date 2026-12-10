@@ -83,10 +83,10 @@ export default function CustomerBookingClient({
 
   // Booking / Active Ride
   const [activeRide, setActiveRide] = useState<RideWithDriver | null>(null);
-  const [notifiedCount, setNotifiedCount] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+  const [gpsLocked, setGpsLocked] = useState(false);
 
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -195,6 +195,7 @@ export default function CustomerBookingClient({
     setGpsStatus("Detecting GPS...");
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        setGpsLocked(true);
         setGpsStatus("GPS locked!");
         reverseGeocodePickup(pos.coords.latitude, pos.coords.longitude);
       },
@@ -348,7 +349,6 @@ export default function CustomerBookingClient({
         return;
       }
       setActiveRide(data.ride);
-      setNotifiedCount(data.notifiedCount ?? 0);
     } catch {
       setErrorMsg("Network error. Please retry.");
     } finally {
@@ -368,9 +368,6 @@ export default function CustomerBookingClient({
       const data = await res.json();
       if (res.ok && data.ride) {
         setActiveRide(data.ride);
-        if (mode === "rematch") {
-          setNotifiedCount(data.notifiedCount ?? 0);
-        }
       }
     } finally {
       setSubmitting(false);
@@ -447,17 +444,22 @@ export default function CustomerBookingClient({
                   </div>
                 </div>
                 <h2 className="text-lg font-bold text-slate-900">
-                  Searching for nearby autos...
+                  Searching for nearest auto...
                 </h2>
                 <p className="mt-1 text-sm text-slate-600">
-                  Alerted{" "}
-                  <strong className="text-slate-900">{notifiedCount}</strong>{" "}
-                  On-Duty driver{notifiedCount === 1 ? "" : "s"} within{" "}
-                  {settings.search_radius_km} km via{" "}
-                  {settings.whatsapp_alerts_enabled
-                    ? "Driver Portal & WhatsApp"
-                    : "Live Driver Portal Audio Alert"}
-                  .
+                  {activeRide.notified_driver_ids.length > 0 ? (
+                    <>
+                      Alerted{" "}
+                      <strong className="text-slate-900">nearest</strong> On-Duty
+                      driver (auto-moves to next nearby auto in 20s if not
+                      accepted).
+                    </>
+                  ) : (
+                    <>
+                      No unassigned drivers left in {settings.search_radius_km}{" "}
+                      km right now. Tap Re-Ping Nearby to retry.
+                    </>
+                  )}
                 </p>
                 <div className="mt-4 rounded-xl bg-slate-50 p-3 text-left text-xs text-slate-600">
                   <div className="flex justify-between">
@@ -480,10 +482,10 @@ export default function CustomerBookingClient({
                   </div>
                 </div>
 
-                {notifiedCount === 0 && (
+                {activeRide.notified_driver_ids.length === 0 && (
                   <p className="mt-3 rounded-lg bg-amber-50 p-2.5 text-xs text-amber-800">
-                    No On-Duty drivers in range right now. Keep this screen
-                    open or retry in a moment.
+                    No On-Duty drivers available right now. Tap Re-Ping Nearby
+                    or retry in a moment.
                   </p>
                 )}
 
@@ -666,10 +668,20 @@ export default function CustomerBookingClient({
                   <button
                     type="button"
                     onClick={handleDetectGps}
-                    className="inline-flex items-center gap-1 rounded-lg bg-green-50 px-2.5 py-1 text-xs font-semibold text-green-700 hover:bg-green-100"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                      gpsLocked
+                        ? "bg-green-100 text-green-800 ring-1 ring-green-300 hover:bg-green-200"
+                        : "animate-pulse bg-green-600 text-white shadow-md ring-4 ring-green-400/50 hover:bg-green-700"
+                    }`}
                   >
+                    {!gpsLocked && (
+                      <span className="relative flex h-2.5 w-2.5">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-yellow-300 opacity-90" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-yellow-300" />
+                      </span>
+                    )}
                     <Crosshair className="h-3.5 w-3.5" />
-                    Use My GPS
+                    {gpsLocked ? "GPS Locked ✓" : "Use My GPS"}
                   </button>
                 </div>
                 <input

@@ -43,6 +43,7 @@ export interface Ride {
   notified_driver_ids: string[];
   excluded_driver_ids: string[];
   created_at: string;
+  last_alerted_at?: string | null;
   accepted_at: string | null;
   driver_arrived_at?: string | null;
   completed_at: string | null;
@@ -85,4 +86,18 @@ export interface WhatsAppLog {
   content: string;
   payload_json: Record<string, unknown>;
   created_at: string;
+}
+
+export interface DriverPushSubscription {
+  id: string;
+  driver_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: string;
+}
+
+export interface VapidKeyPair {
+  publicKey: string;
+  privateKey: string;
 }

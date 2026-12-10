@@ -6,6 +6,7 @@ import {
   haversineDistanceKm,
 } from "../geo";
 import type { DriverWithDistance, RideWithDriver } from "../types";
+import { sendDriverRideWebPush, sendRideTakenWebPush } from "../push";
 import {
   sendCustomerConfirmationWhatsApp,
   sendDriverRideAlertWhatsApp,
@@ -13,6 +14,47 @@ import {
   sendWhatsAppText,
   sendWinningDriverDetailsWhatsApp,
 } from "../whatsapp";
+
+export const DRIVER_ALERT_TIMEOUT_MS = 20_000;
+
+const globalForTimers = globalThis as unknown as {
+  __quickerEscalationTimers?: Map<string, ReturnType<typeof setTimeout>>;
+};
+
+function getEscalationTimers(): Map<string, ReturnType<typeof setTimeout>> {
+  if (!globalForTimers.__quickerEscalationTimers) {
+    globalForTimers.__quickerEscalationTimers = new Map();
+  }
+  return globalForTimers.__quickerEscalationTimers;
+}
+
+export function clearRideEscalationTimer(rideId: string): void {
+  const timers = getEscalationTimers();
+  const existing = timers.get(rideId);
+  if (existing) {
+    clearTimeout(existing);
+    timers.delete(rideId);
+  }
+}
+
+export function scheduleRideEscalation(
+  db: DatabaseAdapter,
+  rideId: string,
+  timeoutMs = DRIVER_ALERT_TIMEOUT_MS
+): void {
+  clearRideEscalationTimer(rideId);
+  const timer = setTimeout(() => {
+    getEscalationTimers().delete(rideId);
+    void escalateRideToNextDriver(db, rideId, {
+      onlyIfTimedOut: true,
+      timeoutMs,
+    }).catch(() => {});
+  }, timeoutMs);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+  getEscalationTimers().set(rideId, timer);
+}
 
 export interface BookRidePayload {
   customer_name: string;
@@ -60,14 +102,20 @@ export async function createAndBroadcastRide(
     todayIST
   );
 
+  // Closest-first sequential dispatch: alert ONLY the #1 nearest driver first
+  const firstBatch = nearbyDrivers.slice(0, 1);
+
   const ride = await db.createRide({
     ...input,
     distance_km: distanceKm,
     estimated_fare: estimatedFare,
-    notified_driver_ids: nearbyDrivers.map((d) => d.id),
+    notified_driver_ids: firstBatch.map((d) => d.id),
   });
 
-  await broadcastRideToDrivers(db, ride, nearbyDrivers);
+  await broadcastRideToDrivers(db, ride, firstBatch);
+  if (firstBatch.length > 0) {
+    scheduleRideEscalation(db, ride.id);
+  }
 
   publishRealtimeEvent({
     type: "ride:created",
@@ -75,7 +123,86 @@ export async function createAndBroadcastRide(
     data: ride,
   });
 
-  return { ride, notifiedDrivers: nearbyDrivers };
+  return { ride, notifiedDrivers: firstBatch };
+}
+
+export async function escalateRideToNextDriver(
+  db: DatabaseAdapter,
+  rideId: string,
+  options?: { onlyIfTimedOut?: boolean; timeoutMs?: number }
+): Promise<RideWithDriver | null> {
+  const existing = await db.getRideById(rideId);
+  if (!existing || existing.status !== "SEARCHING") {
+    clearRideEscalationTimer(rideId);
+    return existing;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? DRIVER_ALERT_TIMEOUT_MS;
+  let cutoffIso: string | undefined;
+
+  if (options?.onlyIfTimedOut) {
+    const lastAlertedMs = new Date(
+      existing.last_alerted_at || existing.created_at
+    ).getTime();
+    if (Date.now() - lastAlertedMs < timeoutMs) {
+      return existing;
+    }
+    cutoffIso = new Date(Date.now() - timeoutMs).toISOString();
+  }
+
+  const settings = await db.getSettings();
+  const todayIST = getTodayIST();
+  const excludeSet = new Set([
+    ...existing.excluded_driver_ids,
+    ...existing.notified_driver_ids,
+  ]);
+
+  const candidates = await db.findEligibleNearbyDrivers(
+    existing.pickup_lat,
+    existing.pickup_lng,
+    settings.search_radius_km,
+    settings.daily_deduction_cost,
+    todayIST,
+    Array.from(excludeSet)
+  );
+
+  const nextBatch = candidates.slice(0, 1);
+  const res = await db.escalateRideAtomic(
+    rideId,
+    nextBatch.map((d) => d.id),
+    cutoffIso
+  );
+
+  if (!res.escalated || !res.ride) {
+    return res.ride;
+  }
+
+  if (res.timedOutDriverIds.length > 0) {
+    publishRealtimeEvent({
+      type: "driver:ride_taken",
+      targetRideId: rideId,
+      targetDriverIds: res.timedOutDriverIds,
+      data: { rideId, reason: "TIMED_OUT" },
+    });
+    await sendRideTakenWebPush(db, res.timedOutDriverIds, rideId).catch(
+      () => {}
+    );
+  }
+
+  if (nextBatch.length > 0) {
+    await broadcastRideToDrivers(db, res.ride, nextBatch);
+    scheduleRideEscalation(db, rideId, timeoutMs);
+  } else {
+    clearRideEscalationTimer(rideId);
+  }
+
+  publishRealtimeEvent({
+    type: "ride:searching",
+    targetRideId: res.ride.id,
+    data: res.ride,
+  });
+
+  return res.ride;
 }
 
 async function broadcastRideToDrivers(
@@ -98,7 +225,10 @@ async function broadcastRideToDrivers(
     },
   });
 
-  // 2. Optionally send 1-on-1 Meta WhatsApp alerts only if enabled in System Settings
+  // 2. Send ₹0 Background Web Push (works even when screen is off or browser is closed)
+  await sendDriverRideWebPush(db, drivers, ride).catch(() => {});
+
+  // 3. Optionally send 1-on-1 Meta WhatsApp alerts only if enabled in System Settings
   const settings = await db.getSettings();
   if (settings.whatsapp_alerts_enabled) {
     await Promise.allSettled(
@@ -140,6 +270,7 @@ export async function handleAcceptRide(
 
   const winningDriver = result.driver;
   const ride = result.ride;
+  clearRideEscalationTimer(ride.id);
 
   // 1. Real-time SSE update to Customer radar screen + Admin live monitor
   publishRealtimeEvent({
@@ -148,7 +279,7 @@ export async function handleAcceptRide(
     data: ride,
   });
 
-  // 2. Notify losing drivers via SSE so their Driver Web Portal clears the alert
+  // 2. Notify losing drivers via SSE + dismiss their background push notification
   const losingDriverIds = ride.notified_driver_ids.filter(
     (id) => id !== winningDriver.id
   );
@@ -159,6 +290,7 @@ export async function handleAcceptRide(
       targetDriverIds: losingDriverIds,
       data: { rideId: ride.id, winnerDriverId: winningDriver.id },
     });
+    await sendRideTakenWebPush(db, losingDriverIds, ride.id).catch(() => {});
   }
 
   // 3. Send WhatsApp notifications only if WhatsApp alerts are enabled in Settings
@@ -198,6 +330,7 @@ export async function handleCancelOrRebroadcastRide(
   const settings = await db.getSettings();
 
   if (mode === "cancel") {
+    clearRideEscalationTimer(rideId);
     const cancelled = await db.cancelRide(rideId);
     if (cancelled) {
       publishRealtimeEvent({
@@ -218,9 +351,14 @@ export async function handleCancelOrRebroadcastRide(
     return { ride: cancelled, notifiedDrivers: [] };
   }
 
-  // mode === "rematch": Exclude the previously assigned driver (if any) and re-search
+  // mode === "rematch": Exclude the previously assigned driver (if any) and re-search.
+  // If all drivers already passed/timed out while SEARCHING, reset excluded list to retry from closest.
   const todayIST = getTodayIST();
-  const excludeIds = [...existing.excluded_driver_ids];
+  const shouldResetExcluded =
+    existing.status === "SEARCHING" && existing.notified_driver_ids.length === 0;
+  const excludeIds = shouldResetExcluded
+    ? []
+    : [...existing.excluded_driver_ids];
   if (
     existing.assigned_driver_id &&
     !excludeIds.includes(existing.assigned_driver_id)
@@ -245,14 +383,22 @@ export async function handleCancelOrRebroadcastRide(
     excludeIds
   );
 
+  const firstBatch = nearbyDrivers.slice(0, 1);
+
   const reopened = await db.reopenRideSearch(
     rideId,
     existing.assigned_driver_id,
-    nearbyDrivers.map((d) => d.id)
+    firstBatch.map((d) => d.id),
+    shouldResetExcluded
   );
 
   if (reopened) {
-    await broadcastRideToDrivers(db, reopened, nearbyDrivers);
+    await broadcastRideToDrivers(db, reopened, firstBatch);
+    if (firstBatch.length > 0) {
+      scheduleRideEscalation(db, reopened.id);
+    } else {
+      clearRideEscalationTimer(reopened.id);
+    }
     publishRealtimeEvent({
       type: "ride:searching",
       targetRideId: reopened.id,
@@ -260,5 +406,5 @@ export async function handleCancelOrRebroadcastRide(
     });
   }
 
-  return { ride: reopened, notifiedDrivers: nearbyDrivers };
+  return { ride: reopened, notifiedDrivers: firstBatch };
 }

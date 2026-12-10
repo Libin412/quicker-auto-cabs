@@ -5,6 +5,7 @@ export const metadata: Metadata = {
   title: "Quicker Auto Cabs | Hyperlocal Auto-Rickshaw Booking",
   description:
     "Scan QR, book nearby auto-rickshaws in seconds with zero app download. Powered by OpenStreetMap & WhatsApp Cloud API.",
+  manifest: "/manifest.webmanifest",
 };
 
 export const viewport: Viewport = {

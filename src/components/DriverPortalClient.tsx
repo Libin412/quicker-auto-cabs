@@ -30,6 +30,23 @@ interface DriverPortalClientProps {
   initialDriver: Driver | null;
 }
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 export default function DriverPortalClient({
   initialDriver,
 }: DriverPortalClientProps) {
@@ -50,6 +67,9 @@ export default function DriverPortalClient({
 
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [notifPermission, setNotifPermission] = useState<string>("default");
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [installPrompt, setInstallPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [ringMuted, setRingMuted] = useState(false);
 
@@ -71,6 +91,14 @@ export default function DriverPortalClient({
     if (typeof window !== "undefined" && "Notification" in window) {
       setNotifPermission(Notification.permission);
     }
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+    };
   }, []);
 
   // Synthesize a loud, unmistakable multi-tone auto alert via Web Audio API
@@ -128,11 +156,51 @@ export default function DriverPortalClient({
     }
   }, [pendingRideAlert?.ride.id]);
 
+  const subscribeToBackgroundPush = useCallback(async (): Promise<boolean> => {
+    if (
+      typeof window === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window)
+    ) {
+      return false;
+    }
+    try {
+      const reg = await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        const keyRes = await fetch("/api/driver/push", { cache: "no-store" });
+        if (!keyRes.ok) return false;
+        const { publicKey } = await keyRes.json();
+        if (!publicKey) return false;
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey),
+        });
+      }
+
+      const saveRes = await fetch("/api/driver/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: sub.toJSON() }),
+      });
+      if (saveRes.ok) {
+        setPushSubscribed(true);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const enableAlerts = async () => {
     setAudioEnabled(true);
     playLoudAlertSound();
+    let perm: NotificationPermission = "default";
     if (typeof window !== "undefined" && "Notification" in window) {
-      const perm = await Notification.requestPermission();
+      perm = await Notification.requestPermission();
       setNotifPermission(perm);
     }
     try {
@@ -148,10 +216,23 @@ export default function DriverPortalClient({
     } catch {
       // Wake lock optional on unsupported browsers
     }
+
+    const pushOk = perm === "granted" ? await subscribeToBackgroundPush() : false;
     setStatusBanner({
-      type: "success",
-      text: "Audio Siren, Browser Push & Screen Wake Lock enabled (₹0 cost)!",
+      type: pushOk ? "success" : "info",
+      text: pushOk
+        ? "Background Push + Siren Active! You will get alerts even when screen is off or browser is closed."
+        : "Audio Siren enabled! Allow browser Notifications to also receive alerts when screen is off.",
     });
+  };
+
+  const handleInstallApp = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === "accepted") {
+      setInstallPrompt(null);
+    }
   };
 
   const driverId = driver?.id || "";
@@ -250,7 +331,10 @@ export default function DriverPortalClient({
         );
         setStatusBanner({
           type: "warning",
-          text: "Ride already accepted by another nearby driver.",
+          text:
+            evt.data?.reason === "TIMED_OUT"
+              ? "Ride offer timed out (20s) — sent to the next nearby auto."
+              : "Ride already accepted by another nearby driver.",
         });
       } catch {
         // ignore
@@ -308,11 +392,38 @@ export default function DriverPortalClient({
       refreshDriverAndActiveRide();
     }, 5000);
 
+    // Sync Service Worker push subscription if permission is already granted
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "granted"
+    ) {
+      subscribeToBackgroundPush();
+    }
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === "PUSH_RIDE_ALERT") {
+        refreshDriverAndActiveRide();
+        playLoudAlertSound();
+      }
+    };
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", handleSwMessage);
+    }
+
     return () => {
       es.close();
       clearInterval(poll);
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", handleSwMessage);
+      }
     };
-  }, [driverId, playLoudAlertSound, refreshDriverAndActiveRide]);
+  }, [
+    driverId,
+    playLoudAlertSound,
+    refreshDriverAndActiveRide,
+    subscribeToBackgroundPush,
+  ]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1070,15 +1181,17 @@ export default function DriverPortalClient({
                   type="button"
                   onClick={enableAlerts}
                   className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold ${
-                    audioEnabled
+                    pushSubscribed || audioEnabled
                       ? "border-green-300 bg-green-50 text-green-800"
-                      : "border-amber-300 bg-amber-50 text-amber-900"
+                      : "animate-pulse border-amber-400 bg-amber-100 text-amber-950"
                   }`}
                 >
-                  <Volume2 className="h-4 w-4" />
-                  {audioEnabled
-                    ? `Audio Ready (${notifPermission}${wakeLockActive ? " • Awake" : ""})`
-                    : "Enable Audio & Push"}
+                  <Volume2 className="h-4 w-4 shrink-0" />
+                  {pushSubscribed
+                    ? `Push + Siren Ready${wakeLockActive ? " • Awake" : ""}`
+                    : audioEnabled
+                    ? `Audio Ready (${notifPermission})`
+                    : "Enable Push & Siren"}
                 </button>
                 <button
                   type="button"
@@ -1089,6 +1202,24 @@ export default function DriverPortalClient({
                   Update Live GPS
                 </button>
               </div>
+
+              {!pushSubscribed && (
+                <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900">
+                  Tap <strong>Enable Push &amp; Siren</strong> once and allow
+                  Notifications so ride alerts still ring even when your screen
+                  is off or browser is closed.
+                </p>
+              )}
+
+              {installPrompt && (
+                <button
+                  type="button"
+                  onClick={handleInstallApp}
+                  className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-900 py-2.5 text-xs font-bold text-autoYellow-400 hover:bg-slate-800"
+                >
+                  📲 Install Quicker Driver App to Home Screen
+                </button>
+              )}
 
               {/* Quick Kozhinjampara Stand Presets */}
               <div className="mt-3">

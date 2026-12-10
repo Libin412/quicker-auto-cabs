@@ -1,11 +1,13 @@
 import type {
   ApprovalStatus,
   Driver,
+  DriverPushSubscription,
   DriverWithDistance,
   Ride,
   RideStatus,
   RideWithDriver,
   SystemSettings,
+  VapidKeyPair,
   WalletTransaction,
   WalletTxType,
   WhatsAppLog,
@@ -18,6 +20,12 @@ export interface DutyToggleResult {
   alreadyDeductedToday: boolean;
   requiredPoints?: number;
   driver: Driver | null;
+}
+
+export interface EscalateRideResult {
+  escalated: boolean;
+  timedOutDriverIds: string[];
+  ride: RideWithDriver | null;
 }
 
 export interface AcceptRideResult {
@@ -142,11 +150,17 @@ export interface DatabaseAdapter {
     rideId: string,
     driverId: string
   ): Promise<RideWithDriver | null>;
+  escalateRideAtomic(
+    rideId: string,
+    nextDriverIds: string[],
+    onlyIfAlertedBeforeIso?: string
+  ): Promise<EscalateRideResult>;
   cancelRide(rideId: string): Promise<RideWithDriver | null>;
   reopenRideSearch(
     rideId: string,
     excludeDriverId: string | null,
-    notifiedDriverIds: string[]
+    notifiedDriverIds: string[],
+    resetExcluded?: boolean
   ): Promise<RideWithDriver | null>;
   markDriverArrived(
     rideId: string,
@@ -162,6 +176,16 @@ export interface DatabaseAdapter {
     payload_json?: Record<string, unknown>;
   }): Promise<WhatsAppLog>;
   listWhatsAppLogs(limit?: number): Promise<WhatsAppLog[]>;
+
+  getOrCreateVapidKeys(): Promise<VapidKeyPair>;
+  saveDriverPushSubscription(
+    driverId: string,
+    sub: { endpoint: string; p256dh: string; auth: string }
+  ): Promise<void>;
+  listDriverPushSubscriptions(
+    driverIds: string[]
+  ): Promise<DriverPushSubscription[]>;
+  deletePushSubscriptionByEndpoint(endpoint: string): Promise<void>;
 
   countDrivers(): Promise<number>;
 }

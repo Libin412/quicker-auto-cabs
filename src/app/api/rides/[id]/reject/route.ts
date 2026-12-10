@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedDriverId } from "@/lib/auth";
 import { getDb } from "@/lib/db";
-import { publishRealtimeEvent } from "@/lib/events";
+import { escalateRideToNextDriver } from "@/lib/services/dispatch";
 
 export async function POST(
   _request: Request,
@@ -17,24 +17,22 @@ export async function POST(
 
   const { id } = await context.params;
   const db = await getDb();
-  const updatedRide = await db.rejectRideByDriver(id, authedDriverId);
+  const rejected = await db.rejectRideByDriver(id, authedDriverId);
 
-  if (!updatedRide) {
+  if (!rejected) {
     return NextResponse.json(
       { error: "Ride is no longer available to reject" },
       { status: 404 }
     );
   }
 
-  publishRealtimeEvent({
-    type: "ride:searching",
-    targetRideId: updatedRide.id,
-    data: updatedRide,
-  });
+  // Immediately escalate to the next closest eligible driver without waiting 20s
+  const escalated = await escalateRideToNextDriver(db, id);
+  const current = escalated ?? rejected;
 
   return NextResponse.json({
     ok: true,
-    rideId: updatedRide.id,
-    remainingNotifiedCount: updatedRide.notified_driver_ids.length,
+    rideId: current.id,
+    remainingNotifiedCount: current.notified_driver_ids.length,
   });
 }
