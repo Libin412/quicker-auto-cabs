@@ -8,6 +8,7 @@ export type RealtimeEventType =
   | "ride:cancelled"
   | "ride:completed"
   | "driver:updated"
+  | "driver:location"
   | "driver:ride_alert"
   | "driver:ride_taken"
   | "whatsapp:logged";

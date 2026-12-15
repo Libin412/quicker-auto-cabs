@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
+import { isAdminAuthenticated } from "@/lib/auth";
 import { getDb } from "@/lib/db";
+import { sanitizeRideForNonAdmin } from "@/lib/privacy";
 import { handleCancelOrRebroadcastRide } from "@/lib/services/dispatch";
 
 export async function POST(
@@ -16,8 +18,9 @@ export async function POST(
     return NextResponse.json({ error: "Ride not found" }, { status: 404 });
   }
 
+  const isAdmin = await isAdminAuthenticated();
   return NextResponse.json({
-    ride: res.ride,
+    ride: isAdmin ? res.ride : sanitizeRideForNonAdmin(res.ride),
     notifiedCount: res.notifiedDrivers.length,
   });
 }

@@ -78,6 +78,14 @@ export async function POST(request: Request) {
       typeof body.distance_km === "number" ? body.distance_km : undefined,
   });
 
+  await db
+    .recordAnalyticsEvent({
+      event_type: "ride_booked",
+      portal: "customer",
+      touchpoint: String(body.pickup_address).slice(0, 80),
+    })
+    .catch(() => {});
+
   return NextResponse.json(
     {
       ride: sanitizeRideForNonAdmin(ride),

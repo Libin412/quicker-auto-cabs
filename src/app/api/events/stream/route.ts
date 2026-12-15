@@ -72,9 +72,14 @@ export async function GET(request: Request) {
 
       const unsubscribe = subscribeRealtimeEvents(
         (evt: RealtimeEventPayload) => {
-          if (role === "customer" && rideId) {
-            if (evt.targetRideId !== rideId) return;
-            send(evt.type, sanitizeEventForNonAdmin(evt));
+          if (role === "customer") {
+            if (evt.type === "driver:location") {
+              send(evt.type, evt);
+              return;
+            }
+            if (rideId && evt.targetRideId === rideId) {
+              send(evt.type, sanitizeEventForNonAdmin(evt));
+            }
             return;
           }
           if (role === "driver" && authedDriverId) {

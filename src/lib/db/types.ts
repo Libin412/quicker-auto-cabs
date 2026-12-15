@@ -1,4 +1,7 @@
 import type {
+  AnalyticsEventType,
+  AnalyticsPortal,
+  AnalyticsSummary,
   ApprovalStatus,
   Driver,
   DriverPushSubscription,
@@ -187,6 +190,14 @@ export interface DatabaseAdapter {
     driverIds: string[]
   ): Promise<DriverPushSubscription[]>;
   deletePushSubscriptionByEndpoint(endpoint: string): Promise<void>;
+
+  recordAnalyticsEvent(entry: {
+    event_type: AnalyticsEventType;
+    portal: AnalyticsPortal;
+    touchpoint?: string;
+    session_id?: string;
+  }): Promise<void>;
+  getAnalyticsSummary(days?: number, todayIST?: string): Promise<AnalyticsSummary>;
 
   countDrivers(): Promise<number>;
 }

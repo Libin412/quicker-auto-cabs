@@ -1,6 +1,7 @@
 import type { DatabaseAdapter } from "../db/types";
 import { publishRealtimeEvent } from "../events";
 import { normalizePhone } from "../geo";
+import { sanitizeDriverForPublicMap } from "../privacy";
 import { sendDriverDutyMenuWhatsApp, sendWhatsAppText } from "../whatsapp";
 import { handleAcceptRide } from "./dispatch";
 import { handleDriverGoOffDuty, handleDriverGoOnDuty } from "./duty";
@@ -115,11 +116,18 @@ export async function processWhatsAppWebhookPayload(
 
         // Location sharing over WhatsApp updates driver's live GPS
         if (msg.type === "location" && msg.location?.latitude != null && msg.location?.longitude != null) {
-          await db.updateDriverLocation(
+          const updatedLoc = await db.updateDriverLocation(
             driver.id,
             msg.location.latitude,
             msg.location.longitude
           );
+          if (updatedLoc) {
+            publishRealtimeEvent({
+              type: "driver:location",
+              targetDriverIds: [updatedLoc.id],
+              data: sanitizeDriverForPublicMap(updatedLoc),
+            });
+          }
           await sendWhatsAppText(
             db,
             fromPhone,

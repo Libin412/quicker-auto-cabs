@@ -19,9 +19,11 @@ CREATE TABLE IF NOT EXISTS drivers (
     CHECK (duty_status IN ('ON_DUTY', 'OFF_DUTY')),
   wallet_points INTEGER NOT NULL DEFAULT 0 CHECK (wallet_points >= 0),
   last_deduction_date TEXT DEFAULT NULL, -- YYYY-MM-DD in Asia/Kolkata
+  last_ride_at TIMESTAMPTZ DEFAULT NULL,
   current_lat DOUBLE PRECISION DEFAULT NULL,
   current_lng DOUBLE PRECISION DEFAULT NULL,
   fcm_token TEXT DEFAULT NULL,
+  pin_hash TEXT DEFAULT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -54,7 +56,9 @@ CREATE TABLE IF NOT EXISTS rides (
   notified_driver_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
   excluded_driver_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_alerted_at TIMESTAMPTZ DEFAULT NOW(),
   accepted_at TIMESTAMPTZ DEFAULT NULL,
+  driver_arrived_at TIMESTAMPTZ DEFAULT NULL,
   completed_at TIMESTAMPTZ DEFAULT NULL
 );
 
@@ -79,12 +83,27 @@ CREATE TABLE IF NOT EXISTS system_settings (
   base_fare INTEGER NOT NULL DEFAULT 30,
   per_km_fare INTEGER NOT NULL DEFAULT 15,
   whatsapp_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  show_fare_to_customer BOOLEAN NOT NULL DEFAULT TRUE,
+  vapid_public_key TEXT DEFAULT NULL,
+  vapid_private_key TEXT DEFAULT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-INSERT INTO system_settings (id, search_radius_km, daily_deduction_cost, base_fare, per_km_fare, whatsapp_alerts_enabled)
-VALUES (1, 10.0, 15, 30, 15, FALSE)
+INSERT INTO system_settings (id, search_radius_km, daily_deduction_cost, base_fare, per_km_fare, whatsapp_alerts_enabled, show_fare_to_customer)
+VALUES (1, 10.0, 15, 30, 15, FALSE, TRUE)
 ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  driver_id UUID NOT NULL REFERENCES drivers(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_subs_driver ON push_subscriptions (driver_id);
 
 CREATE TABLE IF NOT EXISTS whatsapp_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -97,3 +116,15 @@ CREATE TABLE IF NOT EXISTS whatsapp_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_whatsapp_logs_created ON whatsapp_logs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS analytics_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_type TEXT NOT NULL,
+  portal TEXT NOT NULL,
+  touchpoint TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_analytics_created ON analytics_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_analytics_type_created ON analytics_events (event_type, created_at DESC);

@@ -3,7 +3,11 @@
  * Supports OpenStreetMap (Nominatim + OSRM) by default with Google Maps toggle.
  */
 
+import type { DriverWithDistance } from "./types";
+
 const EARTH_RADIUS_KM = 6371;
+export const FAIR_ROTATION_ZONE_KM = 2.5;
+export const FAIR_ROTATION_SPREAD_KM = 1.5;
 
 export function toRadians(deg: number): number {
   return (deg * Math.PI) / 180;
@@ -90,4 +94,48 @@ export function getBoundingBox(lat: number, lng: number, radiusKm: number) {
     minLng: lng - lngDelta,
     maxLng: lng + lngDelta,
   };
+}
+
+function getLastRideTimestampMs(lastRideAt?: string | null): number {
+  if (!lastRideAt) return 0;
+  const ms = Date.parse(lastRideAt);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Rank nearby eligible drivers using local fair rotation:
+ * Drivers in the local pickup zone (within max(2.5 km, closest + 1.5 km))
+ * are ordered by who has waited longest since their last ride (never-served first,
+ * then oldest last_ride_at), breaking ties by closest distance.
+ * Drivers outside the local zone are grouped in 2.5 km bands after local drivers.
+ */
+export function rankDriversForFairDispatch(
+  drivers: DriverWithDistance[]
+): DriverWithDistance[] {
+  if (drivers.length <= 1) return [...drivers];
+
+  const minDistance = Math.min(...drivers.map((d) => d.distance_km));
+  const localZoneKm = Math.max(
+    FAIR_ROTATION_ZONE_KM,
+    minDistance + FAIR_ROTATION_SPREAD_KM
+  );
+
+  return [...drivers].sort((a, b) => {
+    const aTier =
+      a.distance_km <= localZoneKm
+        ? 0
+        : 1 + Math.floor((a.distance_km - localZoneKm) / FAIR_ROTATION_ZONE_KM);
+    const bTier =
+      b.distance_km <= localZoneKm
+        ? 0
+        : 1 + Math.floor((b.distance_km - localZoneKm) / FAIR_ROTATION_ZONE_KM);
+
+    if (aTier !== bTier) return aTier - bTier;
+
+    const aLastMs = getLastRideTimestampMs(a.last_ride_at);
+    const bLastMs = getLastRideTimestampMs(b.last_ride_at);
+    if (aLastMs !== bLastMs) return aLastMs - bLastMs;
+
+    return a.distance_km - b.distance_km;
+  });
 }

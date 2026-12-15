@@ -256,6 +256,7 @@ test("Driver PIN auth, customer phone redaction, arrival ping, and short QR code
 
   const arrived = await db.markDriverArrived(ride.id, authRecord.driver.id);
   assert.ok(arrived?.driver_arrived_at);
+  assert.equal(arrived?.customer_phone, "919876543210");
 
   // Short stand QR code resolves cleanly
   assert.equal(getStandByCode("1")?.name, "Kozhinjampara Bus Stand");
@@ -339,4 +340,196 @@ test("VAPID keys persist and driver push subscriptions save, list, and delete cl
     show_fare_to_customer: false,
   });
   assert.equal(updatedSettings.show_fare_to_customer, false);
+});
+
+test("Analytics summary aggregates fleet duty status, installs, visitors, and touchpoints", async () => {
+  const db = await setupFreshTestDb();
+
+  await db.recordAnalyticsEvent({
+    event_type: "customer_visit",
+    portal: "customer",
+    touchpoint: "QR: Kozhinjampara Bus Stand",
+    session_id: "cust-1",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "customer_visit",
+    portal: "customer",
+    touchpoint: "Direct Browser",
+    session_id: "cust-1",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "customer_visit",
+    portal: "customer",
+    touchpoint: "QR: Athani Hospital",
+    session_id: "cust-2",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "qr_scan",
+    portal: "customer",
+    touchpoint: "Kozhinjampara Bus Stand",
+    session_id: "cust-1",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "gps_used",
+    portal: "customer",
+    touchpoint: "gps_button",
+    session_id: "cust-2",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "customer_install",
+    portal: "customer",
+    touchpoint: "pwa_install",
+    session_id: "cust-1",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "driver_visit",
+    portal: "driver",
+    touchpoint: "Browser",
+    session_id: "drv-1",
+  });
+  await db.recordAnalyticsEvent({
+    event_type: "driver_install",
+    portal: "driver",
+    touchpoint: "pwa_install",
+    session_id: "drv-1",
+  });
+
+  const summary = await db.getAnalyticsSummary(30);
+  // Seeded DB has 4 drivers: Ramesh & Suresh ON_DUTY (2), Manoj & Imran OFF_DUTY (2)
+  assert.equal(summary.fleet.totalDrivers, 4);
+  assert.equal(summary.fleet.onDutyDrivers, 2);
+  assert.equal(summary.fleet.offDutyDrivers, 2);
+
+  assert.equal(summary.installs.customerInstalls, 1);
+  assert.equal(summary.installs.driverInstalls, 1);
+
+  assert.equal(summary.visitors.totalCustomerVisits, 3);
+  assert.equal(summary.visitors.uniqueCustomerVisitors, 2);
+  assert.equal(summary.visitors.totalDriverVisits, 1);
+  assert.equal(summary.visitors.uniqueDriverVisitors, 1);
+
+  assert.equal(summary.touchpoints.qrScans, 1);
+  assert.equal(summary.touchpoints.gpsUsed, 1);
+  assert.equal(summary.dailyTrend.length, 7);
+});
+
+test("Fair rotation dispatch alerts 2nd nearby driver after 1st driver takes a ride and returns, and excludes busy drivers", async () => {
+  const db = await setupFreshTestDb();
+  const ramesh = await db.getDriverByPhone("919845011101"); // at 10.7402, 76.8346 (Kozhinjampara Stand)
+  const suresh = await db.getDriverByPhone("919845011102"); // at 10.7383, 76.8169 (~1.94 km away)
+  assert.ok(ramesh && suresh);
+
+  // Add a 3rd approved ON_DUTY driver far away (~8.5 km away) to verify local rotation doesn't jump to far drivers first
+  const farDriver = await db.createDriver({
+    name: "Far Driver",
+    phone: "919845099999",
+    auto_number: "KL-70-F-9999",
+    approval_status: "APPROVED",
+    duty_status: "ON_DUTY",
+    wallet_points: 100,
+    last_deduction_date: getTodayIST(),
+    current_lat: 10.7402,
+    current_lng: 76.912,
+  });
+
+  // Ride 1 at Kozhinjampara Bus Stand: Ramesh is #1 closest -> gets alerted first
+  const booking1 = await createAndBroadcastRide(db, {
+    customer_name: "Customer One",
+    customer_phone: "9876500101",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Athani Hospital",
+    drop_lat: 10.7458,
+    drop_lng: 76.8148,
+  });
+  assert.deepEqual(
+    booking1.notifiedDrivers.map((d) => d.id),
+    [ramesh.id]
+  );
+
+  // Ramesh accepts Ride 1
+  const accept1 = await handleAcceptRide(db, booking1.ride.id, ramesh.id);
+  assert.equal(accept1.ok, true);
+
+  // While Ramesh is on an active ACCEPTED ride, a new booking must exclude Ramesh and go to Suresh
+  const bookingWhileBusy = await createAndBroadcastRide(db, {
+    customer_name: "Customer Busy Check",
+    customer_phone: "9876500102",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Nattukal Junction",
+    drop_lat: 10.7383,
+    drop_lng: 76.8169,
+  });
+  assert.deepEqual(
+    bookingWhileBusy.notifiedDrivers.map((d) => d.id),
+    [suresh.id]
+  );
+  await handleCancelOrRebroadcastRide(db, bookingWhileBusy.ride.id, "cancel");
+
+  // Ramesh completes Ride 1 and returns to the exact same pickup stand
+  await new Promise((r) => setTimeout(r, 10));
+  const completed1 = await db.completeRide(booking1.ride.id);
+  assert.equal(completed1?.status, "COMPLETED");
+  await db.updateDriverLocation(ramesh.id, 10.7402, 76.8346);
+
+  // Ride 2 at the same location: even though Ramesh is closest again, Suresh (#2 local) must get the alert first!
+  const booking2 = await createAndBroadcastRide(db, {
+    customer_name: "Customer Two",
+    customer_phone: "9876500103",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Athani Hospital",
+    drop_lat: 10.7458,
+    drop_lng: 76.8148,
+  });
+  assert.deepEqual(
+    booking2.notifiedDrivers.map((d) => d.id),
+    [suresh.id]
+  );
+
+  // If Suresh declines Ride 2, escalation falls back to Ramesh (local) before Far Driver (~8.5 km)
+  await db.rejectRideByDriver(booking2.ride.id, suresh.id);
+  const escalated2 = await escalateRideToNextDriver(db, booking2.ride.id);
+  assert.deepEqual(escalated2?.notified_driver_ids, [ramesh.id]);
+  assert.notEqual(escalated2?.notified_driver_ids[0], farDriver.id);
+
+  // Cancel Ride 2, now test Ride 2b accepted & completed by Suresh -> Ride 3 rotates back to Ramesh
+  await handleCancelOrRebroadcastRide(db, booking2.ride.id, "cancel");
+  const booking2b = await createAndBroadcastRide(db, {
+    customer_name: "Customer Two B",
+    customer_phone: "9876500104",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Nattukal Junction",
+    drop_lat: 10.7383,
+    drop_lng: 76.8169,
+  });
+  assert.deepEqual(
+    booking2b.notifiedDrivers.map((d) => d.id),
+    [suresh.id]
+  );
+  await handleAcceptRide(db, booking2b.ride.id, suresh.id);
+  await new Promise((r) => setTimeout(r, 10));
+  await db.completeRide(booking2b.ride.id);
+
+  // Ride 3: Ramesh waited longer since last ride -> Ramesh gets the alert first again!
+  const booking3 = await createAndBroadcastRide(db, {
+    customer_name: "Customer Three",
+    customer_phone: "9876500105",
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Athani Hospital",
+    drop_lat: 10.7458,
+    drop_lng: 76.8148,
+  });
+  assert.deepEqual(
+    booking3.notifiedDrivers.map((d) => d.id),
+    [ramesh.id]
+  );
 });

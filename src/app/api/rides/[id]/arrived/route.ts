@@ -33,5 +33,13 @@ export async function POST(
     data: ride,
   });
 
-  return NextResponse.json({ ride: sanitizeRideForNonAdmin(ride) });
+  await db
+    .recordAnalyticsEvent({
+      event_type: "driver_arrived_ping",
+      portal: "driver",
+      session_id: authedDriverId,
+    })
+    .catch(() => {});
+
+  return NextResponse.json({ ride });
 }

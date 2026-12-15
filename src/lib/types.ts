@@ -14,6 +14,7 @@ export interface Driver {
   duty_status: DutyStatus;
   wallet_points: number;
   last_deduction_date: string | null;
+  last_ride_at?: string | null;
   current_lat: number | null;
   current_lng: number | null;
   fcm_token: string | null;
@@ -101,4 +102,77 @@ export interface DriverPushSubscription {
 export interface VapidKeyPair {
   publicKey: string;
   privateKey: string;
+}
+
+export type AnalyticsPortal = "customer" | "driver" | "admin";
+
+export type AnalyticsEventType =
+  | "customer_visit"
+  | "driver_visit"
+  | "customer_install"
+  | "driver_install"
+  | "customer_standalone_open"
+  | "driver_standalone_open"
+  | "qr_scan"
+  | "gps_used"
+  | "stand_selected"
+  | "ride_booked"
+  | "driver_push_enabled"
+  | "driver_ride_rejected"
+  | "driver_arrived_ping";
+
+export interface AnalyticsSummary {
+  days: number;
+  fleet: {
+    totalDrivers: number;
+    onDutyDrivers: number;
+    offDutyDrivers: number;
+    approvedDrivers: number;
+    pendingDrivers: number;
+    rejectedDrivers: number;
+    pushEnabledDrivers: number;
+  };
+  installs: {
+    customerInstalls: number;
+    driverInstalls: number;
+    customerStandaloneOpens: number;
+    driverStandaloneOpens: number;
+  };
+  visitors: {
+    totalCustomerVisits: number;
+    uniqueCustomerVisitors: number;
+    todayCustomerVisits: number;
+    totalDriverVisits: number;
+    uniqueDriverVisitors: number;
+  };
+  rides: {
+    totalRides: number;
+    searchingRides: number;
+    acceptedRides: number;
+    completedRides: number;
+    cancelledRides: number;
+    completionRatePct: number;
+    totalDistanceKm: number;
+    totalEstimatedFareValue: number;
+  };
+  wallet: {
+    totalTopupPoints: number;
+    totalDailyPassPoints: number;
+    totalBalancePoints: number;
+  };
+  touchpoints: {
+    qrScans: number;
+    gpsUsed: number;
+    standChipsUsed: number;
+    pushOptIns: number;
+    driverRejects: number;
+    driverArrivedPings: number;
+    bySource: Array<{ touchpoint: string; count: number }>;
+  };
+  dailyTrend: Array<{
+    date: string;
+    customerVisits: number;
+    ridesBooked: number;
+    installs: number;
+  }>;
 }

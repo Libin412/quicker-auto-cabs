@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import QRCode from "qrcode";
 import {
+  BarChart3,
   CheckCircle,
   Coins,
   Download,
@@ -19,12 +20,15 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Smartphone,
   Users,
   XCircle,
 } from "lucide-react";
 import MapView from "./MapView";
+import type { PublicMapDriver } from "@/lib/privacy";
 import { STAND_PRESETS } from "@/lib/stands";
 import type {
+  AnalyticsSummary,
   ApprovalStatus,
   Driver,
   RideStatus,
@@ -38,7 +42,13 @@ interface AdminDashboardClientProps {
   initiallyAuthenticated: boolean;
 }
 
-type AdminTab = "live" | "drivers" | "wallet" | "settings" | "whatsapp";
+type AdminTab =
+  | "live"
+  | "analytics"
+  | "drivers"
+  | "wallet"
+  | "settings"
+  | "whatsapp";
 
 export default function AdminDashboardClient({
   initiallyAuthenticated,
@@ -53,6 +63,8 @@ export default function AdminDashboardClient({
   const [rideFilter, setRideFilter] = useState<RideStatus | "ALL">("ALL");
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [whatsappLogs, setWhatsappLogs] = useState<WhatsAppLog[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [analyticsDays, setAnalyticsDays] = useState<number>(30);
   const [settings, setSettings] = useState<SystemSettings>({
     id: 1,
     search_radius_km: 10,
@@ -100,12 +112,15 @@ export default function AdminDashboardClient({
   const fetchAllAdminData = useCallback(async () => {
     if (!authenticated) return;
     try {
-      const [dRes, rRes, tRes, sRes, wRes] = await Promise.all([
+      const [dRes, rRes, tRes, sRes, wRes, aRes] = await Promise.all([
         fetch("/api/drivers", { cache: "no-store" }),
         fetch("/api/rides?limit=100", { cache: "no-store" }),
         fetch("/api/admin/transactions?limit=100", { cache: "no-store" }),
         fetch("/api/settings", { cache: "no-store" }),
         fetch("/api/whatsapp/logs?limit=60", { cache: "no-store" }),
+        fetch(`/api/admin/analytics?days=${analyticsDays}`, {
+          cache: "no-store",
+        }),
       ]);
       if (dRes.ok) setDrivers((await dRes.json()).drivers || []);
       if (rRes.ok) setRides((await rRes.json()).rides || []);
@@ -115,10 +130,11 @@ export default function AdminDashboardClient({
         if (s) setSettings(s);
       }
       if (wRes.ok) setWhatsappLogs((await wRes.json()).logs || []);
+      if (aRes.ok) setAnalytics((await aRes.json()).summary || null);
     } catch {
       // ignore transient error
     }
-  }, [authenticated]);
+  }, [authenticated, analyticsDays]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -126,12 +142,36 @@ export default function AdminDashboardClient({
 
     const es = new EventSource("/api/events/stream?role=admin");
     const refresh = () => fetchAllAdminData();
+    const handleDriverLocation = (e: MessageEvent) => {
+      try {
+        const evt = JSON.parse(e.data);
+        const loc = evt?.data as PublicMapDriver | undefined;
+        if (!loc?.id) return;
+        setDrivers((prev) =>
+          prev.map((d) =>
+            d.id === loc.id
+              ? {
+                  ...d,
+                  current_lat: loc.current_lat,
+                  current_lng: loc.current_lng,
+                  duty_status: loc.duty_status,
+                  approval_status: loc.approval_status,
+                }
+              : d
+          )
+        );
+      } catch {
+        // ignore
+      }
+    };
     es.addEventListener("ride:created", refresh);
     es.addEventListener("ride:accepted", refresh);
+    es.addEventListener("ride:driver_arrived", refresh);
     es.addEventListener("ride:cancelled", refresh);
     es.addEventListener("ride:completed", refresh);
     es.addEventListener("ride:searching", refresh);
     es.addEventListener("driver:updated", refresh);
+    es.addEventListener("driver:location", handleDriverLocation);
     es.addEventListener("whatsapp:logged", refresh);
 
     return () => es.close();
@@ -513,6 +553,7 @@ export default function AdminDashboardClient({
         <nav className="flex flex-wrap gap-2">
           {[
             { id: "live", label: "Live Map & Rides", icon: MapPin },
+            { id: "analytics", label: "Analytics", icon: BarChart3 },
             { id: "drivers", label: "Driver Verification", icon: Users },
             { id: "wallet", label: "Point Wallet Manager", icon: Coins },
             { id: "settings", label: "Settings & Stand QR", icon: Settings },
@@ -699,6 +740,334 @@ export default function AdminDashboardClient({
                     )}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: ANALYTICS DASHBOARD */}
+        {tab === "analytics" && analytics && (
+          <div className="space-y-4">
+            {/* Filter Header */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900">
+                  Fleet, Install &amp; Touchpoint Analytics
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Live database metrics + visitor/install touchpoints over the
+                  last {analytics.days} days
+                </p>
+              </div>
+              <div className="flex gap-1.5 text-xs">
+                {[7, 30, 90].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setAnalyticsDays(d)}
+                    className={`rounded-lg px-3 py-1.5 font-bold ${
+                      analyticsDays === d
+                        ? "bg-slate-950 text-autoYellow-400"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
+                  >
+                    {d}d
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Row 1: Fleet Status (On-Duty vs Off-Duty) & Installs & Visitors */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              {/* Fleet Duty Breakdown */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                  <Users className="h-3.5 w-3.5 text-slate-700" />
+                  Auto Fleet Status
+                </h3>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <div className="rounded-xl bg-emerald-50 p-3">
+                    <p className="text-[11px] font-semibold text-emerald-700">
+                      On-Duty
+                    </p>
+                    <p className="text-2xl font-black text-emerald-700">
+                      {analytics.fleet.onDutyDrivers}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-100 p-3">
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      Off-Duty
+                    </p>
+                    <p className="text-2xl font-black text-slate-800">
+                      {analytics.fleet.offDutyDrivers}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 space-y-1.5 text-xs text-slate-600">
+                  <div className="flex justify-between">
+                    <span>Approved / Pending / Rejected</span>
+                    <strong className="text-slate-900">
+                      {analytics.fleet.approvedDrivers} /{" "}
+                      {analytics.fleet.pendingDrivers} /{" "}
+                      {analytics.fleet.rejectedDrivers}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Background Push Enabled</span>
+                    <strong className="text-emerald-700">
+                      {analytics.fleet.pushEnabledDrivers} drivers
+                    </strong>
+                  </div>
+                </div>
+              </div>
+
+              {/* App Installs */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                  <Smartphone className="h-3.5 w-3.5 text-slate-700" />
+                  App Installs (PWA)
+                </h3>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <div className="rounded-xl bg-amber-50 p-3">
+                    <p className="text-[11px] font-semibold text-amber-800">
+                      Customer App
+                    </p>
+                    <p className="text-2xl font-black text-amber-900">
+                      {analytics.installs.customerInstalls}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-blue-50 p-3">
+                    <p className="text-[11px] font-semibold text-blue-800">
+                      Driver App
+                    </p>
+                    <p className="text-2xl font-black text-blue-900">
+                      {analytics.installs.driverInstalls}
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 space-y-1.5 text-xs text-slate-600">
+                  <div className="flex justify-between">
+                    <span>Customer App Opens (Standalone)</span>
+                    <strong className="text-slate-900">
+                      {analytics.installs.customerStandaloneOpens}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Driver App Opens (Standalone)</span>
+                    <strong className="text-slate-900">
+                      {analytics.installs.driverStandaloneOpens}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+
+              {/* Visitors & Traffic */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-slate-500">
+                  <BarChart3 className="h-3.5 w-3.5 text-slate-700" />
+                  Visitors ({analytics.days}d)
+                </h3>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      Customer Visits
+                    </p>
+                    <p className="text-2xl font-black text-slate-900">
+                      {analytics.visitors.totalCustomerVisits}
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      {analytics.visitors.uniqueCustomerVisitors} unique •{" "}
+                      {analytics.visitors.todayCustomerVisits} today
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <p className="text-[11px] font-semibold text-slate-600">
+                      Driver Visits
+                    </p>
+                    <p className="text-2xl font-black text-slate-900">
+                      {analytics.visitors.totalDriverVisits}
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      {analytics.visitors.uniqueDriverVisitors} unique
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3 space-y-1.5 text-xs text-slate-600">
+                  <div className="flex justify-between">
+                    <span>Total Rides Booked</span>
+                    <strong className="text-slate-900">
+                      {analytics.rides.totalRides}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Completion Rate</span>
+                    <strong className="text-emerald-700">
+                      {analytics.rides.completionRatePct}% (
+                      {analytics.rides.completedRides} done /{" "}
+                      {analytics.rides.cancelledRides} cancelled)
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Row 2: Touchpoints & Entry Sources */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="mb-3 text-sm font-extrabold text-slate-900">
+                  User &amp; Driver Touchpoints
+                </h3>
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">Stand QR Code Scans</p>
+                    <p className="mt-0.5 text-xl font-black text-slate-900">
+                      {analytics.touchpoints.qrScans}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">&quot;Use My GPS&quot; Taps</p>
+                    <p className="mt-0.5 text-xl font-black text-emerald-700">
+                      {analytics.touchpoints.gpsUsed}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">Quick Stand Chip Taps</p>
+                    <p className="mt-0.5 text-xl font-black text-slate-900">
+                      {analytics.touchpoints.standChipsUsed}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">Driver Push Opt-Ins</p>
+                    <p className="mt-0.5 text-xl font-black text-blue-700">
+                      {analytics.touchpoints.pushOptIns}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">Driver Declines (Rejects)</p>
+                    <p className="mt-0.5 text-xl font-black text-amber-700">
+                      {analytics.touchpoints.driverRejects}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                    <p className="text-slate-500">Driver Arrival Pings</p>
+                    <p className="mt-0.5 text-xl font-black text-slate-900">
+                      {analytics.touchpoints.driverArrivedPings}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="mb-3 text-sm font-extrabold text-slate-900">
+                  Top Entry Sources &amp; QR Locations
+                </h3>
+                {analytics.touchpoints.bySource.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-slate-400">
+                    No visitor touchpoints recorded yet. Open the Customer or
+                    Driver page to see live data here.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {analytics.touchpoints.bySource.map((src) => {
+                      const maxCount = Math.max(
+                        1,
+                        ...analytics.touchpoints.bySource.map((s) => s.count)
+                      );
+                      const pct = Math.round((src.count / maxCount) * 100);
+                      return (
+                        <div key={src.touchpoint} className="text-xs">
+                          <div className="mb-1 flex justify-between font-semibold text-slate-700">
+                            <span className="truncate pr-2">
+                              {src.touchpoint}
+                            </span>
+                            <span className="text-slate-900">{src.count}</span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className="h-full rounded-full bg-autoYellow-400"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Row 3: 7-Day Trend + Wallet Totals */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:col-span-2">
+                <h3 className="mb-3 text-sm font-extrabold text-slate-900">
+                  Last 7 Days Activity (IST)
+                </h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500">
+                        <th className="py-2 pr-3">Date</th>
+                        <th className="py-2 pr-3">Customer Visits</th>
+                        <th className="py-2 pr-3">Rides Booked</th>
+                        <th className="py-2">App Installs</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.dailyTrend.map((day) => (
+                        <tr key={day.date} className="border-b border-slate-100">
+                          <td className="py-2 pr-3 font-semibold text-slate-800">
+                            {day.date}
+                          </td>
+                          <td className="py-2 pr-3">{day.customerVisits}</td>
+                          <td className="py-2 pr-3 font-bold text-emerald-700">
+                            {day.ridesBooked}
+                          </td>
+                          <td className="py-2 font-bold text-blue-700">
+                            {day.installs}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <h3 className="mb-3 text-sm font-extrabold text-slate-900">
+                  Trip &amp; Wallet Totals
+                </h3>
+                <div className="space-y-2.5 text-xs">
+                  <div className="flex justify-between rounded-xl bg-slate-50 p-3">
+                    <span className="text-slate-600">Total Trip Distance</span>
+                    <strong className="text-slate-900">
+                      {analytics.rides.totalDistanceKm} km
+                    </strong>
+                  </div>
+                  <div className="flex justify-between rounded-xl bg-slate-50 p-3">
+                    <span className="text-slate-600">Est. Ride Value</span>
+                    <strong className="text-emerald-700">
+                      ₹{analytics.rides.totalEstimatedFareValue}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between rounded-xl bg-slate-50 p-3">
+                    <span className="text-slate-600">Wallet Top-Ups</span>
+                    <strong className="text-slate-900">
+                      +{analytics.wallet.totalTopupPoints} pts
+                    </strong>
+                  </div>
+                  <div className="flex justify-between rounded-xl bg-slate-50 p-3">
+                    <span className="text-slate-600">Daily Passes Used</span>
+                    <strong className="text-amber-700">
+                      -{analytics.wallet.totalDailyPassPoints} pts
+                    </strong>
+                  </div>
+                  <div className="flex justify-between rounded-xl bg-slate-50 p-3">
+                    <span className="text-slate-600">Current Fleet Wallet</span>
+                    <strong className="text-slate-900">
+                      {analytics.wallet.totalBalancePoints} pts
+                    </strong>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

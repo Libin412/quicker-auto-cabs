@@ -23,7 +23,8 @@ import {
   VolumeX,
   XCircle,
 } from "lucide-react";
-import { getTodayIST, googleMapsPinLink } from "@/lib/geo";
+import { trackAnalyticsEvent, trackInstallOnce } from "@/lib/analytics-client";
+import { getTodayIST, googleMapsPinLink, haversineDistanceKm } from "@/lib/geo";
 import { STAND_PRESETS } from "@/lib/stands";
 import type { Driver, RideWithDriver } from "@/lib/types";
 
@@ -70,8 +71,11 @@ export default function DriverPortalClient({
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [installPrompt, setInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(true);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [ringMuted, setRingMuted] = useState(false);
+  const [liveGpsActive, setLiveGpsActive] = useState(false);
 
   const [pendingRideAlert, setPendingRideAlert] = useState<{
     ride: RideWithDriver;
@@ -86,15 +90,44 @@ export default function DriverPortalClient({
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const visitTrackedRef = useRef(false);
+  const lastGpsSentRef = useRef<{ lat: number; lng: number; at: number } | null>(
+    null
+  );
 
   useEffect(() => {
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)")?.matches ||
+      Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+    setIsStandalone(standalone);
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
     const handleBeforeInstall = (e: Event) => {
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
+    const handleAppInstalled = () => {
+      trackInstallOnce("driver");
+    };
     window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    window.addEventListener("appinstalled", handleAppInstalled);
+
+    if (!visitTrackedRef.current) {
+      visitTrackedRef.current = true;
+      trackAnalyticsEvent(
+        "driver_visit",
+        "driver",
+        standalone ? "Installed App" : "Browser"
+      );
+      if (standalone) {
+        trackAnalyticsEvent("driver_standalone_open", "driver", "pwa");
+      }
+    }
+
     return () => {
       window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      window.removeEventListener("appinstalled", handleAppInstalled);
     };
   }, []);
 
@@ -221,15 +254,99 @@ export default function DriverPortalClient({
   };
 
   const handleInstallApp = async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const choice = await installPrompt.userChoice;
-    if (choice.outcome === "accepted") {
-      setInstallPrompt(null);
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        trackInstallOnce("driver");
+        setInstallPrompt(null);
+        setShowInstallHelp(false);
+      }
+      return;
     }
+    setShowInstallHelp((v) => !v);
   };
 
   const driverId = driver?.id || "";
+  const isTrackingNeeded = Boolean(
+    driver && (driver.duty_status === "ON_DUTY" || activeRide)
+  );
+
+  // Auto-enable continuous GPS tracking if geolocation permission is already granted
+  useEffect(() => {
+    if (!driverId || !isTrackingNeeded) {
+      setLiveGpsActive(false);
+      return;
+    }
+    if (
+      typeof navigator !== "undefined" &&
+      "permissions" in navigator &&
+      typeof navigator.permissions.query === "function"
+    ) {
+      navigator.permissions
+        .query({ name: "geolocation" as PermissionName })
+        .then((perm) => {
+          if (perm.state === "granted") {
+            setLiveGpsActive(true);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [driverId, isTrackingNeeded]);
+
+  // Continuous live GPS watch while ON_DUTY or on an active ride
+  useEffect(() => {
+    if (
+      !driverId ||
+      !isTrackingNeeded ||
+      !liveGpsActive ||
+      typeof navigator === "undefined" ||
+      !("geolocation" in navigator)
+    ) {
+      return;
+    }
+
+    const watchId = navigator.geolocation.watchPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const now = Date.now();
+        const last = lastGpsSentRef.current;
+
+        if (last) {
+          const elapsedMs = now - last.at;
+          if (elapsedMs < 5000) return;
+          const movedKm = haversineDistanceKm(last.lat, last.lng, lat, lng);
+          if (movedKm < 0.015 && elapsedMs < 20000) return;
+        }
+
+        lastGpsSentRef.current = { lat, lng, at: now };
+        try {
+          const res = await fetch(`/api/drivers/${driverId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ current_lat: lat, current_lng: lng }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.driver) setDriver(data.driver);
+          }
+        } catch {
+          // ignore transient error
+        }
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setLiveGpsActive(false);
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [driverId, isTrackingNeeded, liveGpsActive]);
 
   const refreshDriverAndActiveRide = useCallback(async () => {
     if (!driverId) return;
@@ -283,6 +400,32 @@ export default function DriverPortalClient({
         const updated: Driver = evt.data;
         if (updated?.id === driverId) {
           setDriver(updated);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("driver:location", (e: MessageEvent) => {
+      try {
+        const evt = JSON.parse(e.data);
+        const loc = evt.data as Partial<Driver> | undefined;
+        if (loc?.id === driverId) {
+          setDriver((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  current_lat:
+                    loc.current_lat !== undefined
+                      ? loc.current_lat
+                      : prev.current_lat,
+                  current_lng:
+                    loc.current_lng !== undefined
+                      ? loc.current_lng
+                      : prev.current_lng,
+                }
+              : prev
+          );
         }
       } catch {
         // ignore
@@ -375,6 +518,23 @@ export default function DriverPortalClient({
         setStatusBanner({
           type: "warning",
           text: "Ride was cancelled by the customer.",
+        });
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener("ride:completed", (e: MessageEvent) => {
+      try {
+        const evt = JSON.parse(e.data);
+        const ride: RideWithDriver = evt.data;
+        setActiveRide((prev) => {
+          if (prev?.id !== ride.id) return prev;
+          setStatusBanner({
+            type: "success",
+            text: "Trip completed. Ready for your next ride.",
+          });
+          return null;
         });
       } catch {
         // ignore
@@ -517,6 +677,11 @@ export default function DriverPortalClient({
       if (data.driver) {
         setDriver(data.driver);
       }
+      if (res.ok && action === "ON") {
+        setLiveGpsActive(true);
+      } else if (action === "OFF") {
+        setLiveGpsActive(false);
+      }
       setStatusBanner({
         type: res.ok ? "success" : "error",
         text: data.message || data.error || "Duty status updated.",
@@ -541,6 +706,7 @@ export default function DriverPortalClient({
       if (res.ok && data.ride) {
         setPendingRideAlert(null);
         setActiveRide(data.ride);
+        setLiveGpsActive(true);
         setStatusBanner({
           type: "success",
           text: "Ride confirmed. Head to the pickup point.",
@@ -622,29 +788,35 @@ export default function DriverPortalClient({
     if (!driver || !("geolocation" in navigator)) return;
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        lastGpsSentRef.current = { lat, lng, at: Date.now() };
         const res = await fetch(`/api/drivers/${driver.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            current_lat: pos.coords.latitude,
-            current_lng: pos.coords.longitude,
+            current_lat: lat,
+            current_lng: lng,
           }),
         });
         const data = await res.json();
         if (res.ok && data.driver) {
           setDriver(data.driver);
+          setLiveGpsActive(true);
           setStatusBanner({
             type: "success",
-            text: "Location updated via GPS.",
+            text: "Live GPS tracking active. Location updated.",
           });
         }
       },
       () => {
+        setLiveGpsActive(false);
         setStatusBanner({
           type: "warning",
           text: "GPS permission blocked. Tap a stand below to set location.",
         });
-      }
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
     );
   };
 
@@ -1030,15 +1202,21 @@ export default function DriverPortalClient({
                   </a>
                   <a
                     href={googleMapsPinLink(
-                      activeRide.pickup_lat,
-                      activeRide.pickup_lng
+                      activeRide.driver_arrived_at
+                        ? activeRide.drop_lat
+                        : activeRide.pickup_lat,
+                      activeRide.driver_arrived_at
+                        ? activeRide.drop_lng
+                        : activeRide.pickup_lng
                     )}
                     target="_blank"
                     rel="noreferrer"
                     className="flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-3 text-xs font-bold text-white hover:bg-blue-700"
                   >
                     <Navigation className="h-4 w-4" />
-                    Navigate
+                    {activeRide.driver_arrived_at
+                      ? "Navigate Drop"
+                      : "Navigate Pickup"}
                   </a>
                 </div>
 
@@ -1089,9 +1267,16 @@ export default function DriverPortalClient({
             {!pendingRideAlert &&
               !activeRide &&
               driver.duty_status === "ON_DUTY" && (
-                <div className="flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs font-semibold text-emerald-800">
-                  <Radio className="h-4 w-4 animate-pulse text-emerald-600" />
-                  <span>You are online and ready for nearby rides</span>
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs font-semibold text-emerald-800">
+                  <div className="flex items-center gap-2">
+                    <Radio className="h-4 w-4 animate-pulse text-emerald-600" />
+                    <span>You are online and ready for nearby rides</span>
+                  </div>
+                  {liveGpsActive && (
+                    <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                      Live GPS
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -1216,15 +1401,25 @@ export default function DriverPortalClient({
                 </p>
               )}
 
-              {installPrompt && (
-                <button
-                  type="button"
-                  onClick={handleInstallApp}
-                  className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Install Driver App
-                </button>
+              {!isStandalone && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleInstallApp}
+                    className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Install Driver App
+                  </button>
+                  {showInstallHelp && (
+                    <p className="mt-1.5 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+                      Open browser <strong>⋮</strong> menu (or Safari{" "}
+                      <strong>Share</strong>) and tap{" "}
+                      <strong>Add to Home screen</strong> /{" "}
+                      <strong>Install app</strong>.
+                    </p>
+                  )}
+                </>
               )}
 
               {/* Stand Selector */}
@@ -1232,7 +1427,7 @@ export default function DriverPortalClient({
                 <p className="mb-1.5 text-[11px] font-medium text-slate-500">
                   Quick Stand Location
                 </p>
-                <div className="flex gap-1.5 overflow-x-auto pb-1">
+                <div className="flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   {STAND_PRESETS.map((st) => (
                     <button
                       key={st.code}

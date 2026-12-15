@@ -38,6 +38,9 @@ export async function POST(
   publishRealtimeEvent({
     type: "ride:completed",
     targetRideId: ride.id,
+    targetDriverIds: ride.assigned_driver_id
+      ? [ride.assigned_driver_id]
+      : undefined,
     data: ride,
   });
 

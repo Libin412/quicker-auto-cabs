@@ -17,6 +17,7 @@
     "@types/qrcode": "^1.5.5",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
+    "@types/web-push": "^3.6.4",
     "autoprefixer": "^10.4.21",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.475.0",
@@ -31,7 +32,6 @@
     "web-push": "^4.0.0"
   },
   "devDependencies": {
-    "@types/web-push": "^3.6.4",
     "tsx": "^4.19.3"
   }
 }

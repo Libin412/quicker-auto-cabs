@@ -7,6 +7,7 @@ import {
 } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { publishRealtimeEvent } from "@/lib/events";
+import { sanitizeDriverForPublicMap } from "@/lib/privacy";
 import type { ApprovalStatus } from "@/lib/types";
 
 export async function GET(
@@ -50,6 +51,9 @@ export async function PATCH(
     return NextResponse.json({ error: "Driver not found" }, { status: 404 });
   }
 
+  let profileChanged = false;
+  let locationChanged = false;
+
   if (body.approval_status) {
     if (!isAdmin) {
       return NextResponse.json(
@@ -65,6 +69,7 @@ export async function PATCH(
       );
     }
     updated = await db.updateDriverApproval(id, status);
+    profileChanged = true;
   }
 
   if (body.pin !== undefined) {
@@ -82,6 +87,7 @@ export async function PATCH(
       );
     }
     updated = await db.updateDriverPinHash(id, hashDriverPin(pin));
+    profileChanged = true;
   }
 
   if (
@@ -95,6 +101,7 @@ export async function PATCH(
         : updated?.license_url ?? "",
       typeof body.rc_url === "string" ? body.rc_url : updated?.rc_url ?? ""
     );
+    profileChanged = true;
   }
 
   if (
@@ -107,14 +114,24 @@ export async function PATCH(
       body.current_lng,
       body.fcm_token
     );
+    locationChanged = true;
   }
 
   if (updated) {
-    publishRealtimeEvent({
-      type: "driver:updated",
-      targetDriverIds: [updated.id],
-      data: updated,
-    });
+    if (profileChanged) {
+      publishRealtimeEvent({
+        type: "driver:updated",
+        targetDriverIds: [updated.id],
+        data: updated,
+      });
+    }
+    if (profileChanged || locationChanged) {
+      publishRealtimeEvent({
+        type: "driver:location",
+        targetDriverIds: [updated.id],
+        data: sanitizeDriverForPublicMap(updated),
+      });
+    }
   }
 
   return NextResponse.json({ driver: updated });

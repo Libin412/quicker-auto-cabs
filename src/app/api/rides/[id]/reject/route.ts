@@ -30,6 +30,14 @@ export async function POST(
   const escalated = await escalateRideToNextDriver(db, id);
   const current = escalated ?? rejected;
 
+  await db
+    .recordAnalyticsEvent({
+      event_type: "driver_ride_rejected",
+      portal: "driver",
+      session_id: authedDriverId,
+    })
+    .catch(() => {});
+
   return NextResponse.json({
     ok: true,
     rideId: current.id,

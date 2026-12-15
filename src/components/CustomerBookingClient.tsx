@@ -1,13 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import {
   CheckCircle2,
   Clock,
   Crosshair,
   Download,
   Loader2,
+  LocateFixed,
   MapPin,
   Navigation,
   Phone,
@@ -17,9 +17,11 @@ import {
   XCircle,
 } from "lucide-react";
 import MapView, { type MapDriverMarker } from "./MapView";
+import { trackAnalyticsEvent, trackInstallOnce } from "@/lib/analytics-client";
 import { calculateEstimatedFare, haversineDistanceKm } from "@/lib/geo";
+import type { PublicMapDriver } from "@/lib/privacy";
 import { STAND_PRESETS } from "@/lib/stands";
-import type { Driver, RideWithDriver, SystemSettings } from "@/lib/types";
+import type { RideWithDriver, SystemSettings } from "@/lib/types";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -86,6 +88,7 @@ export default function CustomerBookingClient({
 
   // Booking / Active Ride
   const [activeRide, setActiveRide] = useState<RideWithDriver | null>(null);
+  const [mapFitCounter, setMapFitCounter] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
@@ -94,11 +97,12 @@ export default function CustomerBookingClient({
   // PWA Install
   const [installPrompt, setInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
-  const [showIosInstallHint, setShowIosInstallHint] = useState(false);
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
   const [isIosBrowser, setIsIosBrowser] = useState(false);
-  const [isStandalone, setIsStandalone] = useState(false);
+  const [isStandalone, setIsStandalone] = useState(true);
 
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const visitTrackedRef = useRef(false);
 
   const showFare = settings.show_fare_to_customer !== false;
 
@@ -116,7 +120,7 @@ export default function CustomerBookingClient({
       const res = await fetch("/api/drivers", { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
-      const drivers: Driver[] = data.drivers || [];
+      const drivers: PublicMapDriver[] = data.drivers || [];
       setNearbyDrivers(
         drivers
           .filter(
@@ -146,7 +150,91 @@ export default function CustomerBookingClient({
       .then((r) => r.json())
       .then((d) => d.settings && setSettings(d.settings))
       .catch(() => {});
+
+    const driverPoll = setInterval(() => {
+      fetchOnDutyDrivers();
+    }, 5000);
+    return () => clearInterval(driverPoll);
   }, [fetchOnDutyDrivers]);
+
+  const nearestDriverKm = useMemo(() => {
+    if (nearbyDrivers.length === 0) return null;
+    return Math.min(
+      ...nearbyDrivers.map((d) =>
+        haversineDistanceKm(pickupCoords[0], pickupCoords[1], d.lat, d.lng)
+      )
+    );
+  }, [nearbyDrivers, pickupCoords]);
+
+  const assignedDriverCoords = useMemo<[number, number] | null>(() => {
+    if (!activeRide || activeRide.status !== "ACCEPTED" || !activeRide.assigned_driver) {
+      return null;
+    }
+    const liveMatch = nearbyDrivers.find(
+      (d) => d.id === activeRide.assigned_driver?.id
+    );
+    if (liveMatch) return [liveMatch.lat, liveMatch.lng];
+    if (
+      activeRide.assigned_driver.current_lat != null &&
+      activeRide.assigned_driver.current_lng != null
+    ) {
+      return [
+        activeRide.assigned_driver.current_lat,
+        activeRide.assigned_driver.current_lng,
+      ];
+    }
+    return null;
+  }, [activeRide, nearbyDrivers]);
+
+  const assignedDistanceToPickupKm = useMemo(() => {
+    if (!activeRide || !assignedDriverCoords) return null;
+    return haversineDistanceKm(
+      assignedDriverCoords[0],
+      assignedDriverCoords[1],
+      activeRide.pickup_lat,
+      activeRide.pickup_lng
+    );
+  }, [activeRide, assignedDriverCoords]);
+
+  const assignedDistanceToDropKm = useMemo(() => {
+    if (!activeRide || !assignedDriverCoords) return null;
+    return haversineDistanceKm(
+      assignedDriverCoords[0],
+      assignedDriverCoords[1],
+      activeRide.drop_lat,
+      activeRide.drop_lng
+    );
+  }, [activeRide, assignedDriverCoords]);
+
+  const activeMapDrivers = useMemo<MapDriverMarker[]>(() => {
+    if (
+      activeRide?.status === "ACCEPTED" &&
+      activeRide.assigned_driver &&
+      assignedDriverCoords
+    ) {
+      return [
+        {
+          id: activeRide.assigned_driver.id,
+          name: activeRide.assigned_driver.name,
+          auto_number: activeRide.assigned_driver.auto_number,
+          lat: assignedDriverCoords[0],
+          lng: assignedDriverCoords[1],
+          duty_status: "ON_DUTY",
+        },
+      ];
+    }
+    return nearbyDrivers;
+  }, [activeRide, assignedDriverCoords, nearbyDrivers]);
+
+  const activeApproachLine = useMemo<[number, number][] | undefined>(() => {
+    if (!activeRide || activeRide.status !== "ACCEPTED" || !assignedDriverCoords) {
+      return undefined;
+    }
+    const target: [number, number] = activeRide.driver_arrived_at
+      ? [activeRide.drop_lat, activeRide.drop_lng]
+      : [activeRide.pickup_lat, activeRide.pickup_lng];
+    return [assignedDriverCoords, target];
+  }, [activeRide, assignedDriverCoords]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -166,24 +254,46 @@ export default function CustomerBookingClient({
       e.preventDefault();
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
+    const handleAppInstalled = () => {
+      trackInstallOnce("customer");
+    };
     window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    window.addEventListener("appinstalled", handleAppInstalled);
+
+    if (!visitTrackedRef.current) {
+      visitTrackedRef.current = true;
+      const source = initialStand
+        ? `QR: ${initialStand}`
+        : standalone
+        ? "Installed App"
+        : "Direct Browser";
+      trackAnalyticsEvent("customer_visit", "customer", source);
+      if (initialStand) {
+        trackAnalyticsEvent("qr_scan", "customer", initialStand);
+      }
+      if (standalone) {
+        trackAnalyticsEvent("customer_standalone_open", "customer", "pwa");
+      }
+    }
+
     return () => {
       window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      window.removeEventListener("appinstalled", handleAppInstalled);
     };
-  }, []);
+  }, [initialStand]);
 
   const handleInstallCustomerApp = async () => {
     if (installPrompt) {
       await installPrompt.prompt();
       const choice = await installPrompt.userChoice;
       if (choice.outcome === "accepted") {
+        trackInstallOnce("customer");
         setInstallPrompt(null);
+        setShowInstallHelp(false);
       }
       return;
     }
-    if (isIosBrowser) {
-      setShowIosInstallHint((v) => !v);
-    }
+    setShowInstallHelp((v) => !v);
   };
 
   // Reverse geocode pickup when dragged or clicked
@@ -246,6 +356,7 @@ export default function CustomerBookingClient({
       (pos) => {
         setGpsLocked(true);
         setGpsStatus("Current location set");
+        trackAnalyticsEvent("gps_used", "customer", "gps_button");
         reverseGeocodePickup(pos.coords.latitude, pos.coords.longitude);
       },
       () => {
@@ -308,14 +419,66 @@ export default function CustomerBookingClient({
     }
   };
 
-  // Subscribe to SSE for active ride updates + 4s polling fallback
+  // Subscribe to SSE for live driver locations & active ride updates + 4s polling fallback
+  const activeRideId = activeRide?.id ?? null;
   useEffect(() => {
-    if (!activeRide) return;
-    const rideId = activeRide.id;
+    const streamUrl = activeRideId
+      ? `/api/events/stream?role=customer&rideId=${encodeURIComponent(activeRideId)}`
+      : "/api/events/stream?role=customer";
+    const es = new EventSource(streamUrl);
 
-    const es = new EventSource(
-      `/api/events/stream?role=customer&rideId=${encodeURIComponent(rideId)}`
-    );
+    const handleDriverLocation = (e: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(e.data);
+        const loc = parsed?.data as PublicMapDriver | undefined;
+        if (!loc?.id) return;
+
+        setNearbyDrivers((prev) => {
+          const isVisible =
+            loc.approval_status === "APPROVED" &&
+            loc.duty_status === "ON_DUTY" &&
+            loc.current_lat != null &&
+            loc.current_lng != null;
+          if (!isVisible) {
+            return prev.filter((d) => d.id !== loc.id);
+          }
+          const updatedMarker: MapDriverMarker = {
+            id: loc.id,
+            name: loc.name,
+            auto_number: loc.auto_number,
+            lat: loc.current_lat!,
+            lng: loc.current_lng!,
+            duty_status: loc.duty_status,
+          };
+          const exists = prev.some((d) => d.id === loc.id);
+          return exists
+            ? prev.map((d) => (d.id === loc.id ? updatedMarker : d))
+            : [...prev, updatedMarker];
+        });
+
+        setActiveRide((prev) => {
+          if (
+            !prev ||
+            prev.assigned_driver_id !== loc.id ||
+            !prev.assigned_driver ||
+            loc.current_lat == null ||
+            loc.current_lng == null
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            assigned_driver: {
+              ...prev.assigned_driver,
+              current_lat: loc.current_lat,
+              current_lng: loc.current_lng,
+            },
+          };
+        });
+      } catch {
+        // ignore
+      }
+    };
 
     const handleRideUpdate = (e: MessageEvent) => {
       try {
@@ -328,29 +491,36 @@ export default function CustomerBookingClient({
       }
     };
 
-    es.addEventListener("ride:accepted", handleRideUpdate);
-    es.addEventListener("ride:driver_arrived", handleRideUpdate);
-    es.addEventListener("ride:searching", handleRideUpdate);
-    es.addEventListener("ride:cancelled", handleRideUpdate);
-    es.addEventListener("ride:completed", handleRideUpdate);
+    es.addEventListener("driver:location", handleDriverLocation);
+    if (activeRideId) {
+      es.addEventListener("ride:accepted", handleRideUpdate);
+      es.addEventListener("ride:driver_arrived", handleRideUpdate);
+      es.addEventListener("ride:searching", handleRideUpdate);
+      es.addEventListener("ride:cancelled", handleRideUpdate);
+      es.addEventListener("ride:completed", handleRideUpdate);
+    }
 
-    const poll = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/rides/${rideId}`, { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.ride) setActiveRide(data.ride);
-        }
-      } catch {
-        // ignore
-      }
-    }, 4000);
+    const poll = activeRideId
+      ? setInterval(async () => {
+          try {
+            const res = await fetch(`/api/rides/${activeRideId}`, {
+              cache: "no-store",
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.ride) setActiveRide(data.ride);
+            }
+          } catch {
+            // ignore
+          }
+        }, 4000)
+      : null;
 
     return () => {
       es.close();
-      clearInterval(poll);
+      if (poll) clearInterval(poll);
     };
-  }, [activeRide?.id]);
+  }, [activeRideId]);
 
   const handleBookAuto = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -437,7 +607,7 @@ export default function CustomerBookingClient({
           </div>
 
           <nav className="flex items-center gap-1.5 text-xs font-semibold">
-            {!isStandalone && (installPrompt || isIosBrowser) && (
+            {!isStandalone && (
               <button
                 type="button"
                 onClick={handleInstallCustomerApp}
@@ -447,27 +617,26 @@ export default function CustomerBookingClient({
                 Install
               </button>
             )}
-            <Link
-              href="/driver"
-              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-950 hover:bg-slate-900/15"
-            >
-              Driver
-            </Link>
-            <Link
-              href="/admin"
-              className="rounded-lg bg-white/80 px-2.5 py-1.5 text-slate-900 hover:bg-white"
-            >
-              Admin
-            </Link>
           </nav>
         </div>
       </header>
 
       <main className="mx-auto max-w-lg px-3.5 pt-3">
-        {showIosInstallHint && isIosBrowser && (
+        {showInstallHelp && !isStandalone && (
           <div className="mb-3 rounded-xl border border-amber-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 shadow-sm">
-            To save Quicker Auto on iPhone: tap the <strong>Share</strong> icon
-            in Safari and choose <strong>Add to Home Screen</strong>.
+            {isIosBrowser ? (
+              <span>
+                To install on iPhone: tap the <strong>Share</strong> button in
+                Safari and select <strong>Add to Home Screen</strong>.
+              </span>
+            ) : (
+              <span>
+                To install on Android: open your browser <strong>⋮</strong>{" "}
+                menu (top-right) and tap <strong>Add to Home screen</strong> or{" "}
+                <strong>Install app</strong>. If opened inside a QR scanner,
+                choose <strong>Open in Chrome</strong> first.
+              </span>
+            )}
           </div>
         )}
 
@@ -484,13 +653,72 @@ export default function CustomerBookingClient({
           /* ACTIVE RIDE STATUS */
           <section className="space-y-3">
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+              <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-700">
+                  <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+                  {activeRide.status === "ACCEPTED" &&
+                  activeRide.assigned_driver ? (
+                    assignedDistanceToPickupKm != null ? (
+                      activeRide.driver_arrived_at ? (
+                        <span>
+                          Arrived •{" "}
+                          <strong className="text-slate-900">
+                            {assignedDistanceToDropKm?.toFixed(1)} km
+                          </strong>{" "}
+                          to drop (~
+                          {Math.max(
+                            1,
+                            Math.round((assignedDistanceToDropKm ?? 0) * 3)
+                          )}{" "}
+                          min)
+                        </span>
+                      ) : assignedDistanceToPickupKm <= 0.1 ? (
+                        <span className="text-emerald-700">
+                          Auto is arriving near pickup (&lt; 100 m)
+                        </span>
+                      ) : (
+                        <span>
+                          Auto is{" "}
+                          <strong className="text-slate-900">
+                            {assignedDistanceToPickupKm.toFixed(1)} km
+                          </strong>{" "}
+                          away (~
+                          {Math.max(
+                            1,
+                            Math.round(assignedDistanceToPickupKm * 3)
+                          )}{" "}
+                          min)
+                        </span>
+                      )
+                    ) : (
+                      <span>Live tracking {activeRide.assigned_driver.auto_number}</span>
+                    )
+                  ) : (
+                    <span>
+                      {nearbyDrivers.length} auto
+                      {nearbyDrivers.length === 1 ? "" : "s"} nearby
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMapFitCounter((c) => c + 1)}
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+                >
+                  <LocateFixed className="h-3 w-3" />
+                  Center
+                </button>
+              </div>
               <MapView
                 center={pickupCoords}
                 pickup={[activeRide.pickup_lat, activeRide.pickup_lng]}
                 drop={[activeRide.drop_lat, activeRide.drop_lng]}
                 polyline={polyline}
-                drivers={nearbyDrivers}
-                className="h-52 w-full"
+                approachLine={activeApproachLine}
+                drivers={activeMapDrivers}
+                highlightedDriverId={activeRide.assigned_driver_id}
+                fitKey={`${activeRide.id}-${activeRide.status}-${activeRide.driver_arrived_at ? "arrived" : "enroute"}-${mapFitCounter}`}
+                className="h-56 w-full"
               />
             </div>
 
@@ -603,11 +831,32 @@ export default function CustomerBookingClient({
                   </div>
                 </div>
 
-                {activeRide.driver_arrived_at && (
-                  <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-                    Your driver has arrived at the pickup point.
+                {activeRide.driver_arrived_at ? (
+                  <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+                    <span className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                      Your driver has arrived at the pickup point.
+                    </span>
+                    {assignedDistanceToDropKm != null && (
+                      <span className="shrink-0 text-[11px] font-semibold text-emerald-700">
+                        {assignedDistanceToDropKm.toFixed(1)} km to drop
+                      </span>
+                    )}
                   </div>
+                ) : (
+                  assignedDistanceToPickupKm != null && (
+                    <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-slate-800">
+                      <span className="flex items-center gap-2 font-semibold">
+                        <Navigation className="h-4 w-4 shrink-0 text-emerald-600" />
+                        {assignedDistanceToPickupKm <= 0.1
+                          ? "Auto is right near your pickup"
+                          : `Auto is ${assignedDistanceToPickupKm.toFixed(1)} km away`}
+                      </span>
+                      <span className="shrink-0 font-bold text-emerald-700">
+                        ~{Math.max(1, Math.round(assignedDistanceToPickupKm * 3))} min
+                      </span>
+                    </div>
+                  )
                 )}
 
                 {settings.whatsapp_alerts_enabled && (
@@ -679,10 +928,13 @@ export default function CustomerBookingClient({
             <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
               <div className="flex items-center justify-between border-b border-slate-100 px-3 py-2 text-xs">
                 <div className="flex items-center gap-1.5 font-semibold text-slate-700">
-                  <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
                   <span>
                     {nearbyDrivers.length} auto
                     {nearbyDrivers.length === 1 ? "" : "s"} nearby
+                    {nearestDriverKm != null
+                      ? ` • Nearest ${nearestDriverKm.toFixed(1)} km`
+                      : ""}
                   </span>
                 </div>
                 <div className="flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
@@ -768,7 +1020,7 @@ export default function CustomerBookingClient({
                       {gpsStatus}
                     </p>
                   )}
-                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {STAND_PRESETS.map((st) => (
                       <button
                         key={st.code}
@@ -777,6 +1029,7 @@ export default function CustomerBookingClient({
                           setPickupCoords([st.lat, st.lng]);
                           setPickupAddress(st.name);
                           setGpsStatus(`Pickup: ${st.name}`);
+                          trackAnalyticsEvent("stand_selected", "customer", st.name);
                         }}
                         className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-400 hover:bg-slate-100"
                       >
@@ -823,7 +1076,7 @@ export default function CustomerBookingClient({
                     </ul>
                   )}
 
-                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+                  <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {POPULAR_DROPS.map((p) => (
                       <button
                         key={p.label}

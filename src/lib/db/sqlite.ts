@@ -3,8 +3,12 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import * as webpush from "web-push";
-import { getBoundingBox, haversineDistanceKm, normalizePhone } from "../geo";
+import { buildAnalyticsSummary, type RawAnalyticsEventRow } from "../analytics-summary";
+import { getBoundingBox, getTodayIST, haversineDistanceKm, normalizePhone, rankDriversForFairDispatch } from "../geo";
 import type {
+  AnalyticsEventType,
+  AnalyticsPortal,
+  AnalyticsSummary,
   ApprovalStatus,
   Driver,
   DriverPushSubscription,
@@ -71,6 +75,8 @@ function mapDriver(row: Record<string, unknown>): Driver {
     wallet_points: Number(row.wallet_points),
     last_deduction_date:
       row.last_deduction_date == null ? null : String(row.last_deduction_date),
+    last_ride_at:
+      row.last_ride_at == null ? null : String(row.last_ride_at),
     current_lat: row.current_lat == null ? null : Number(row.current_lat),
     current_lng: row.current_lng == null ? null : Number(row.current_lng),
     fcm_token: row.fcm_token == null ? null : String(row.fcm_token),
@@ -156,6 +162,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         duty_status TEXT NOT NULL DEFAULT 'OFF_DUTY',
         wallet_points INTEGER NOT NULL DEFAULT 0,
         last_deduction_date TEXT DEFAULT NULL,
+        last_ride_at TEXT DEFAULT NULL,
         current_lat REAL DEFAULT NULL,
         current_lng REAL DEFAULT NULL,
         fcm_token TEXT DEFAULT NULL,
@@ -240,6 +247,20 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
         payload_json TEXT DEFAULT '{}',
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS analytics_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        portal TEXT NOT NULL,
+        touchpoint TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_analytics_created
+        ON analytics_events (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_analytics_type_created
+        ON analytics_events (event_type, created_at DESC);
     `);
 
     try {
@@ -251,6 +272,11 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     }
     try {
       this.db.exec("ALTER TABLE drivers ADD COLUMN pin_hash TEXT DEFAULT NULL;");
+    } catch {
+      // column already exists
+    }
+    try {
+      this.db.exec("ALTER TABLE drivers ADD COLUMN last_ride_at TEXT DEFAULT NULL;");
     } catch {
       // column already exists
     }
@@ -721,7 +747,11 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
            AND current_lng IS NOT NULL
            AND current_lat BETWEEN ? AND ?
            AND current_lng BETWEEN ? AND ?
-           AND (last_deduction_date = ? OR wallet_points >= ?)`
+           AND (last_deduction_date = ? OR wallet_points >= ?)
+           AND id NOT IN (
+             SELECT assigned_driver_id FROM rides
+             WHERE status = 'ACCEPTED' AND assigned_driver_id IS NOT NULL
+           )`
       )
       .all(
         box.minLat,
@@ -749,7 +779,7 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
       }
     }
 
-    return results.sort((a, b) => a.distance_km - b.distance_km);
+    return rankDriversForFairDispatch(results);
   }
 
   private hydrateRide(row: Record<string, unknown>): RideWithDriver {
@@ -879,6 +909,14 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
            WHERE id = ? AND status = 'SEARCHING'`
         )
         .run(driverId, now, rideId);
+
+      if (result.changes > 0) {
+        this.db
+          .prepare(
+            `UPDATE drivers SET last_ride_at = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(now, now, driverId);
+      }
 
       const rideRow = this.db
         .prepare("SELECT * FROM rides WHERE id = ?")
@@ -1074,11 +1112,25 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
   async completeRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE rides SET status = 'COMPLETED', completed_at = ? WHERE id = ? AND status = 'ACCEPTED'`
-      )
-      .run(now, rideId);
+    this.runTransaction(() => {
+      const row = this.db
+        .prepare(
+          "SELECT assigned_driver_id FROM rides WHERE id = ? AND status = 'ACCEPTED'"
+        )
+        .get(rideId);
+      const res = this.db
+        .prepare(
+          `UPDATE rides SET status = 'COMPLETED', completed_at = ? WHERE id = ? AND status = 'ACCEPTED'`
+        )
+        .run(now, rideId);
+      if (res.changes > 0 && row?.assigned_driver_id) {
+        this.db
+          .prepare(
+            `UPDATE drivers SET last_ride_at = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(now, now, String(row.assigned_driver_id));
+      }
+    });
     return this.getRideById(rideId);
   }
 
@@ -1208,6 +1260,69 @@ export class SqliteDatabaseAdapter implements DatabaseAdapter {
     this.db
       .prepare("DELETE FROM push_subscriptions WHERE endpoint = ?")
       .run(endpoint);
+  }
+
+  async recordAnalyticsEvent(entry: {
+    event_type: AnalyticsEventType;
+    portal: AnalyticsPortal;
+    touchpoint?: string;
+    session_id?: string;
+  }): Promise<void> {
+    await this.init();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO analytics_events (id, event_type, portal, touchpoint, session_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        entry.event_type,
+        entry.portal,
+        String(entry.touchpoint || "").slice(0, 120),
+        String(entry.session_id || "").slice(0, 80),
+        now
+      );
+  }
+
+  async getAnalyticsSummary(
+    days = 30,
+    todayIST = getTodayIST()
+  ): Promise<AnalyticsSummary> {
+    await this.init();
+    const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+    const [drivers, rides, walletTransactions] = await Promise.all([
+      this.listDrivers(),
+      this.listRides(undefined, 5000),
+      this.listWalletTransactions(undefined, 5000),
+    ]);
+    const pushCountRow = this.db
+      .prepare("SELECT COUNT(DISTINCT driver_id) AS cnt FROM push_subscriptions")
+      .get();
+    const eventRows = this.db
+      .prepare(
+        "SELECT event_type, portal, touchpoint, session_id, created_at FROM analytics_events WHERE created_at >= ? ORDER BY created_at DESC"
+      )
+      .all(cutoffIso);
+
+    const events: RawAnalyticsEventRow[] = eventRows.map((r) => ({
+      event_type: String(r.event_type) as AnalyticsEventType,
+      portal: String(r.portal),
+      touchpoint: String(r.touchpoint ?? ""),
+      session_id: String(r.session_id ?? ""),
+      created_at: String(r.created_at),
+    }));
+
+    return buildAnalyticsSummary({
+      days,
+      todayIST,
+      drivers,
+      pushEnabledDrivers: Number(pushCountRow?.cnt ?? 0),
+      rides,
+      walletTransactions,
+      events,
+    });
   }
 
   async countDrivers(): Promise<number> {

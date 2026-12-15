@@ -1,7 +1,11 @@
 import { Pool, type PoolClient } from "pg";
 import * as webpush from "web-push";
-import { getBoundingBox, haversineDistanceKm, normalizePhone } from "../geo";
+import { buildAnalyticsSummary, type RawAnalyticsEventRow } from "../analytics-summary";
+import { getBoundingBox, getTodayIST, haversineDistanceKm, normalizePhone, rankDriversForFairDispatch } from "../geo";
 import type {
+  AnalyticsEventType,
+  AnalyticsPortal,
+  AnalyticsSummary,
   ApprovalStatus,
   Driver,
   DriverPushSubscription,
@@ -37,6 +41,9 @@ function mapDriver(row: Record<string, unknown>): Driver {
     wallet_points: Number(row.wallet_points),
     last_deduction_date:
       row.last_deduction_date == null ? null : String(row.last_deduction_date),
+    last_ride_at: row.last_ride_at
+      ? new Date(String(row.last_ride_at)).toISOString()
+      : null,
     current_lat: row.current_lat == null ? null : Number(row.current_lat),
     current_lng: row.current_lng == null ? null : Number(row.current_lng),
     fcm_token: row.fcm_token == null ? null : String(row.fcm_token),
@@ -125,6 +132,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         duty_status TEXT NOT NULL DEFAULT 'OFF_DUTY',
         wallet_points INTEGER NOT NULL DEFAULT 0 CHECK (wallet_points >= 0),
         last_deduction_date TEXT DEFAULT NULL,
+        last_ride_at TIMESTAMPTZ DEFAULT NULL,
         current_lat DOUBLE PRECISION DEFAULT NULL,
         current_lng DOUBLE PRECISION DEFAULT NULL,
         fcm_token TEXT DEFAULT NULL,
@@ -133,6 +141,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE drivers ADD COLUMN IF NOT EXISTS pin_hash TEXT DEFAULT NULL;
+      ALTER TABLE drivers ADD COLUMN IF NOT EXISTS last_ride_at TIMESTAMPTZ DEFAULT NULL;
       CREATE INDEX IF NOT EXISTS idx_drivers_active_coords
         ON drivers (approval_status, duty_status, current_lat, current_lng);
 
@@ -209,6 +218,19 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
         payload_json JSONB DEFAULT '{}'::jsonb,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      CREATE TABLE IF NOT EXISTS analytics_events (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        event_type TEXT NOT NULL,
+        portal TEXT NOT NULL,
+        touchpoint TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_created
+        ON analytics_events (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_analytics_type_created
+        ON analytics_events (event_type, created_at DESC);
     `);
     this.initialized = true;
   }
@@ -588,7 +610,11 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
          AND current_lng IS NOT NULL
          AND current_lat BETWEEN $1 AND $2
          AND current_lng BETWEEN $3 AND $4
-         AND (last_deduction_date = $5 OR wallet_points >= $6)`,
+         AND (last_deduction_date = $5 OR wallet_points >= $6)
+         AND id NOT IN (
+           SELECT assigned_driver_id FROM rides
+           WHERE status = 'ACCEPTED' AND assigned_driver_id IS NOT NULL
+         )`,
       [box.minLat, box.maxLat, box.minLng, box.maxLng, todayIST, dailyCost]
     );
     const excluded = new Set(excludeDriverIds);
@@ -605,7 +631,7 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
       );
       if (dist <= radiusKm) out.push({ ...d, distance_km: dist });
     }
-    return out.sort((a, b) => a.distance_km - b.distance_km);
+    return rankDriversForFairDispatch(out);
   }
 
   private async hydrateRide(
@@ -749,6 +775,11 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
             : "ALREADY_TAKEN";
         return { ok: false, reason, ride: hydrated, driver };
       }
+
+      await client.query(
+        `UPDATE drivers SET last_ride_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [driverId]
+      );
 
       return {
         ok: true,
@@ -902,10 +933,18 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
 
   async completeRide(rideId: string): Promise<RideWithDriver | null> {
     await this.init();
-    await this.pool.query(
-      `UPDATE rides SET status = 'COMPLETED', completed_at = NOW() WHERE id = $1 AND status = 'ACCEPTED'`,
-      [rideId]
-    );
+    await this.withTx(async (client) => {
+      const upd = await client.query(
+        `UPDATE rides SET status = 'COMPLETED', completed_at = NOW() WHERE id = $1 AND status = 'ACCEPTED' RETURNING assigned_driver_id`,
+        [rideId]
+      );
+      if (upd.rows[0]?.assigned_driver_id) {
+        await client.query(
+          `UPDATE drivers SET last_ride_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [upd.rows[0].assigned_driver_id]
+        );
+      }
+    });
     return this.getRideById(rideId);
   }
 
@@ -1032,6 +1071,64 @@ export class PostgresDatabaseAdapter implements DatabaseAdapter {
     await this.pool.query("DELETE FROM push_subscriptions WHERE endpoint = $1", [
       endpoint,
     ]);
+  }
+
+  async recordAnalyticsEvent(entry: {
+    event_type: AnalyticsEventType;
+    portal: AnalyticsPortal;
+    touchpoint?: string;
+    session_id?: string;
+  }): Promise<void> {
+    await this.init();
+    await this.pool.query(
+      `INSERT INTO analytics_events (event_type, portal, touchpoint, session_id)
+       VALUES ($1, $2, $3, $4)`,
+      [
+        entry.event_type,
+        entry.portal,
+        String(entry.touchpoint || "").slice(0, 120),
+        String(entry.session_id || "").slice(0, 80),
+      ]
+    );
+  }
+
+  async getAnalyticsSummary(
+    days = 30,
+    todayIST = getTodayIST()
+  ): Promise<AnalyticsSummary> {
+    await this.init();
+    const cutoffIso = new Date(Date.now() - days * 86_400_000).toISOString();
+    const [drivers, rides, walletTransactions, pushRes, eventRes] =
+      await Promise.all([
+        this.listDrivers(),
+        this.listRides(undefined, 5000),
+        this.listWalletTransactions(undefined, 5000),
+        this.pool.query(
+          "SELECT COUNT(DISTINCT driver_id)::int AS cnt FROM push_subscriptions"
+        ),
+        this.pool.query(
+          "SELECT event_type, portal, touchpoint, session_id, created_at FROM analytics_events WHERE created_at >= $1 ORDER BY created_at DESC",
+          [cutoffIso]
+        ),
+      ]);
+
+    const events: RawAnalyticsEventRow[] = eventRes.rows.map((r) => ({
+      event_type: String(r.event_type) as AnalyticsEventType,
+      portal: String(r.portal),
+      touchpoint: String(r.touchpoint ?? ""),
+      session_id: String(r.session_id ?? ""),
+      created_at: new Date(String(r.created_at)).toISOString(),
+    }));
+
+    return buildAnalyticsSummary({
+      days,
+      todayIST,
+      drivers,
+      pushEnabledDrivers: Number(pushRes.rows[0]?.cnt ?? 0),
+      rides,
+      walletTransactions,
+      events,
+    });
   }
 
   async countDrivers(): Promise<number> {

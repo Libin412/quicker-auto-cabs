@@ -6,6 +6,10 @@ export const metadata: Metadata = {
   description:
     "Scan QR, book nearby auto-rickshaws in seconds with zero app download. Powered by OpenStreetMap & WhatsApp Cloud API.",
   manifest: "/manifest.webmanifest",
+  icons: {
+    icon: "/icon-192.png",
+    apple: "/icon-192.png",
+  },
 };
 
 export const viewport: Viewport = {

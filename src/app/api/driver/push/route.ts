@@ -40,6 +40,13 @@ export async function POST(request: Request) {
     p256dh,
     auth,
   });
+  await db
+    .recordAnalyticsEvent({
+      event_type: "driver_push_enabled",
+      portal: "driver",
+      session_id: authedDriverId,
+    })
+    .catch(() => {});
 
   return NextResponse.json({ ok: true });
 }

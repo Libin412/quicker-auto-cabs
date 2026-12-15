@@ -1,6 +1,7 @@
 import type { DatabaseAdapter, DutyToggleResult } from "../db/types";
 import { publishRealtimeEvent } from "../events";
 import { getTodayIST } from "../geo";
+import { sanitizeDriverForPublicMap } from "../privacy";
 import type { Driver } from "../types";
 import { sendWhatsAppButtons, sendWhatsAppText } from "../whatsapp";
 
@@ -61,6 +62,11 @@ export async function handleDriverGoOnDuty(
     targetDriverIds: [result.driver.id],
     data: result.driver,
   });
+  publishRealtimeEvent({
+    type: "driver:location",
+    targetDriverIds: [result.driver.id],
+    data: sanitizeDriverForPublicMap(result.driver),
+  });
 
   return { ...result, message: msg };
 }
@@ -92,6 +98,11 @@ export async function handleDriverGoOffDuty(
     type: "driver:updated",
     targetDriverIds: [driver.id],
     data: driver,
+  });
+  publishRealtimeEvent({
+    type: "driver:location",
+    targetDriverIds: [driver.id],
+    data: sanitizeDriverForPublicMap(driver),
   });
 
   return { ok: true, driver, message: msg };
