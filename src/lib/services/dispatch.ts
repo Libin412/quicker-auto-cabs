@@ -57,8 +57,8 @@ export function scheduleRideEscalation(
 }
 
 export interface BookRidePayload {
-  customer_name: string;
-  customer_phone: string;
+  customer_name?: string;
+  customer_phone?: string;
   pickup_address: string;
   pickup_lat: number;
   pickup_lng: number;
@@ -107,6 +107,8 @@ export async function createAndBroadcastRide(
 
   const ride = await db.createRide({
     ...input,
+    customer_name: input.customer_name?.trim() || "Customer",
+    customer_phone: input.customer_phone?.trim() || "",
     distance_km: distanceKm,
     estimated_fare: estimatedFare,
     notified_driver_ids: firstBatch.map((d) => d.id),
@@ -297,7 +299,9 @@ export async function handleAcceptRide(
   if (settings.whatsapp_alerts_enabled) {
     const notifications: Promise<unknown>[] = [
       sendWinningDriverDetailsWhatsApp(db, winningDriver, ride),
-      sendCustomerConfirmationWhatsApp(db, ride, winningDriver),
+      ...(ride.customer_phone
+        ? [sendCustomerConfirmationWhatsApp(db, ride, winningDriver)]
+        : []),
     ];
 
     for (const loserId of losingDriverIds) {
