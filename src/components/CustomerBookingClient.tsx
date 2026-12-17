@@ -10,6 +10,7 @@ import {
   Loader2,
   LocateFixed,
   MapPin,
+  Mic,
   Navigation,
   Phone,
   RefreshCw,
@@ -33,6 +34,59 @@ interface SearchResult {
   label: string;
   lat: number;
   lng: number;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string;
+}
+
+interface SpeechRecognitionLike extends EventTarget {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  continuous: boolean;
+  onstart: ((ev: Event) => void) | null;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: ((ev: Event) => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as Window & {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function cleanVoiceDestination(raw: string): string {
+  return raw
+    .trim()
+    .replace(
+      /^(go to|take me to|drop me at|drop at|destination is|destination)\s+/i,
+      ""
+    )
+    .replace(/[.!?,]+$/, "")
+    .trim();
 }
 
 interface CustomerBookingClientProps {
@@ -63,10 +117,6 @@ export default function CustomerBookingClient({
   const [settings, setSettings] = useState<SystemSettings>(initialSettings);
   const [nearbyDrivers, setNearbyDrivers] = useState<MapDriverMarker[]>([]);
 
-  // Customer details
-  const [customerName, setCustomerName] = useState("");
-  const [customerPhone, setCustomerPhone] = useState("");
-
   // Location & map state
   const [pickupCoords, setPickupCoords] = useState<[number, number]>([
     defaultLat,
@@ -94,6 +144,8 @@ export default function CustomerBookingClient({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<string | null>(null);
   const [gpsLocked, setGpsLocked] = useState(false);
+  const [isListeningVoice, setIsListeningVoice] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null);
 
   // PWA Install
   const [installPrompt, setInstallPrompt] =
@@ -103,6 +155,7 @@ export default function CustomerBookingClient({
   const [isStandalone, setIsStandalone] = useState(true);
 
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const visitTrackedRef = useRef(false);
 
   const showFare = settings.show_fare_to_customer !== false;
@@ -280,8 +333,17 @@ export default function CustomerBookingClient({
     return () => {
       window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
       window.removeEventListener("appinstalled", handleAppInstalled);
+      recognitionRef.current?.abort();
     };
   }, [initialStand]);
+
+  useEffect(() => {
+    if (activeRide && recognitionRef.current) {
+      recognitionRef.current.abort();
+      recognitionRef.current = null;
+      setIsListeningVoice(false);
+    }
+  }, [activeRide]);
 
   const handleInstallCustomerApp = async () => {
     if (installPrompt) {
@@ -367,34 +429,185 @@ export default function CustomerBookingClient({
     );
   };
 
+  const selectDropPlace = useCallback((place: SearchResult) => {
+    setDropCoords([place.lat, place.lng]);
+    setDropAddress(place.label);
+    setDropQuery(place.label);
+    setSearchResults([]);
+    setVoiceStatus(null);
+  }, []);
+
+  const searchDropPlaces = useCallback(
+    async (
+      query: string,
+      options?: { autoSelectSingle?: boolean; fromVoice?: boolean }
+    ) => {
+      const trimmed = query.trim();
+      if (trimmed.length < 2) {
+        setSearchResults([]);
+        if (options?.fromVoice) {
+          setVoiceStatus("Didn't catch a destination name. Please try again.");
+        }
+        return;
+      }
+      setIsSearchingPlace(true);
+      try {
+        const res = await fetch(
+          `/api/geocode?mode=search&q=${encodeURIComponent(trimmed)}`
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        const results: SearchResult[] = data.results || [];
+        if (options?.autoSelectSingle && results.length === 1) {
+          selectDropPlace(results[0]);
+          if (options.fromVoice) {
+            setVoiceStatus(`Destination set: ${results[0].label}`);
+          }
+          return;
+        }
+        setSearchResults(results);
+        if (options?.fromVoice) {
+          setVoiceStatus(
+            results.length > 0
+              ? `Heard "${trimmed}" — tap a matching destination`
+              : `No places found for "${trimmed}". Try typing or tap a popular spot.`
+          );
+        }
+      } catch {
+        if (options?.fromVoice) {
+          setVoiceStatus("Could not search destination. Please try again.");
+        }
+      } finally {
+        setIsSearchingPlace(false);
+      }
+    },
+    [selectDropPlace]
+  );
+
   const handleDropSearchChange = (val: string) => {
+    if (recognitionRef.current) {
+      recognitionRef.current.abort();
+      recognitionRef.current = null;
+      setIsListeningVoice(false);
+    }
+    setVoiceStatus(null);
     setDropQuery(val);
     if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
     if (val.trim().length < 2) {
       setSearchResults([]);
       return;
     }
-    searchTimeoutRef.current = setTimeout(async () => {
-      setIsSearchingPlace(true);
-      try {
-        const res = await fetch(
-          `/api/geocode?mode=search&q=${encodeURIComponent(val)}`
-        );
-        if (res.ok) {
-          const data = await res.json();
-          setSearchResults(data.results || []);
-        }
-      } finally {
-        setIsSearchingPlace(false);
-      }
+    searchTimeoutRef.current = setTimeout(() => {
+      void searchDropPlaces(val);
     }, 350);
   };
 
-  const selectDropPlace = (place: SearchResult) => {
-    setDropCoords([place.lat, place.lng]);
-    setDropAddress(place.label);
-    setDropQuery(place.label);
-    setSearchResults([]);
+  const handleVoiceDestination = () => {
+    if (isListeningVoice && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setIsListeningVoice(false);
+      setVoiceStatus(null);
+      return;
+    }
+
+    const SpeechRecognitionClass = getSpeechRecognitionCtor();
+    if (!SpeechRecognitionClass) {
+      setVoiceStatus(
+        "Voice input is not supported in this browser. Please type your destination."
+      );
+      return;
+    }
+
+    if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+    recognitionRef.current?.abort();
+
+    const recognition = new SpeechRecognitionClass();
+    recognition.lang = "en-IN";
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.continuous = false;
+    recognitionRef.current = recognition;
+
+    let finalTranscript = "";
+    let latestTranscript = "";
+    let searchTriggered = false;
+
+    recognition.onstart = () => {
+      setIsListeningVoice(true);
+      setErrorMsg(null);
+      setVoiceStatus("Listening... say your destination");
+    };
+
+    recognition.onresult = (event) => {
+      let combined = "";
+      let hasFinal = false;
+      for (let i = 0; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        combined += `${res?.[0]?.transcript || ""} `;
+        if (res?.isFinal) hasFinal = true;
+      }
+
+      const cleaned = cleanVoiceDestination(combined);
+      if (!cleaned) return;
+      latestTranscript = cleaned;
+      setDropQuery(cleaned);
+
+      if (hasFinal && !searchTriggered) {
+        finalTranscript = cleaned;
+        searchTriggered = true;
+        void searchDropPlaces(cleaned, {
+          autoSelectSingle: true,
+          fromVoice: true,
+        });
+      }
+    };
+
+    recognition.onerror = (event) => {
+      setIsListeningVoice(false);
+      recognitionRef.current = null;
+      switch (event.error) {
+        case "aborted":
+          setVoiceStatus(null);
+          break;
+        case "no-speech":
+          setVoiceStatus("Didn't catch that. Tap Speak and try again.");
+          break;
+        case "audio-capture":
+          setVoiceStatus("No microphone found on this device.");
+          break;
+        case "not-allowed":
+        case "service-not-allowed":
+          setVoiceStatus(
+            "Microphone permission denied. Allow mic access or type destination."
+          );
+          break;
+        case "network":
+          setVoiceStatus("Voice search needs an internet connection.");
+          break;
+        default:
+          setVoiceStatus("Could not recognize speech. Please try again.");
+      }
+    };
+
+    recognition.onend = () => {
+      setIsListeningVoice(false);
+      recognitionRef.current = null;
+      if (!searchTriggered && !finalTranscript && latestTranscript) {
+        searchTriggered = true;
+        void searchDropPlaces(latestTranscript, {
+          autoSelectSingle: true,
+          fromVoice: true,
+        });
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      setIsListeningVoice(false);
+      recognitionRef.current = null;
+      setVoiceStatus("Could not start microphone. Please try again.");
+    }
   };
 
   const handleMapClick = async (lat: number, lng: number) => {
@@ -527,14 +740,6 @@ export default function CustomerBookingClient({
     e.preventDefault();
     setErrorMsg(null);
 
-    if (!customerName.trim()) {
-      setErrorMsg("Please enter your name.");
-      return;
-    }
-    if (customerPhone.replace(/\D/g, "").length < 10) {
-      setErrorMsg("Please enter a valid 10-digit mobile number.");
-      return;
-    }
     if (!dropCoords) {
       setErrorMsg("Please select your destination.");
       return;
@@ -546,8 +751,6 @@ export default function CustomerBookingClient({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          customer_name: customerName.trim(),
-          customer_phone: customerPhone.trim(),
           pickup_address: pickupAddress,
           pickup_lat: pickupCoords[0],
           pickup_lng: pickupCoords[1],
@@ -866,12 +1069,13 @@ export default function CustomerBookingClient({
                   )
                 )}
 
-                {settings.whatsapp_alerts_enabled && (
-                  <p className="mt-3 flex items-center gap-1.5 text-xs text-emerald-700">
-                    <ShieldCheck className="h-4 w-4 shrink-0" />
-                    Booking details sent to your WhatsApp
-                  </p>
-                )}
+                {settings.whatsapp_alerts_enabled &&
+                  activeRide.customer_phone && (
+                    <p className="mt-3 flex items-center gap-1.5 text-xs text-emerald-700">
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      Booking details sent to your WhatsApp
+                    </p>
+                  )}
 
                 <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <a
@@ -1048,23 +1252,64 @@ export default function CustomerBookingClient({
 
                 {/* Drop */}
                 <div className="relative border-t border-slate-100 pt-3">
-                  <span className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                    <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" />
-                    Destination
-                  </span>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                      <span className="h-2.5 w-2.5 rounded-sm bg-rose-500" />
+                      Destination
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleVoiceDestination}
+                      aria-pressed={isListeningVoice}
+                      aria-label={
+                        isListeningVoice
+                          ? "Stop voice destination input"
+                          : "Speak destination location"
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                        isListeningVoice
+                          ? "animate-pulse bg-rose-600 text-white shadow-sm ring-4 ring-rose-400/40"
+                          : "bg-slate-950 text-autoYellow-400 shadow-sm hover:bg-slate-800"
+                      }`}
+                    >
+                      {isListeningVoice && (
+                        <span className="relative flex h-2 w-2">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-white opacity-90" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-white" />
+                        </span>
+                      )}
+                      <Mic className="h-3 w-3" />
+                      {isListeningVoice ? "Listening..." : "Speak"}
+                    </button>
+                  </div>
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
                     <input
                       type="text"
                       value={dropQuery}
                       onChange={(e) => handleDropSearchChange(e.target.value)}
-                      placeholder="Where are you going?"
+                      placeholder={
+                        isListeningVoice
+                          ? "Listening... say destination"
+                          : "Where are you going?"
+                      }
                       className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-9 text-sm font-medium text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
                     />
                     {isSearchingPlace && (
                       <Loader2 className="absolute right-3 top-3 h-4 w-4 animate-spin text-slate-400" />
                     )}
                   </div>
+                  {voiceStatus && (
+                    <p
+                      className={`mt-1 text-[11px] ${
+                        isListeningVoice
+                          ? "font-medium text-rose-600"
+                          : "text-slate-500"
+                      }`}
+                    >
+                      {voiceStatus}
+                    </p>
+                  )}
 
                   {searchResults.length > 0 && (
                     <ul className="absolute z-20 mt-1 max-h-48 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg">
@@ -1122,36 +1367,6 @@ export default function CustomerBookingClient({
                   )}
                 </div>
               )}
-
-              {/* Rider Details */}
-              <div className="grid grid-cols-1 gap-2.5 border-t border-slate-100 pt-3 sm:grid-cols-2">
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-600">
-                    Your Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="Enter name"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-600">
-                    Mobile Number
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={customerPhone}
-                    onChange={(e) => setCustomerPhone(e.target.value)}
-                    placeholder="10-digit number"
-                    className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
 
               {errorMsg && (
                 <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
