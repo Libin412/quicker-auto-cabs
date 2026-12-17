@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -617,6 +618,12 @@ export default function CustomerBookingClient({
                 Install
               </button>
             )}
+            <Link
+              href="/driver"
+              className="rounded-lg bg-slate-900/10 px-2.5 py-1.5 text-slate-950 hover:bg-slate-900/15"
+            >
+              Driver
+            </Link>
           </nav>
         </div>
       </header>
