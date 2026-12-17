@@ -685,10 +685,12 @@ export default function AdminDashboardClient({
                       filteredRides.map((r) => (
                         <tr key={r.id} className="border-b border-slate-100">
                           <td className="py-2.5 pr-3 font-semibold text-slate-900">
-                            {r.customer_name}
-                            <div className="text-[11px] font-normal text-slate-500">
-                              +{r.customer_phone}
-                            </div>
+                            {r.customer_name || "Customer"}
+                            {r.customer_phone && (
+                              <div className="text-[11px] font-normal text-slate-500">
+                                +{r.customer_phone}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 pr-3">
                             <div className="font-medium text-slate-800">
