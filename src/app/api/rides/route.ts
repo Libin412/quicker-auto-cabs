@@ -46,8 +46,6 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   if (
     !body ||
-    !body.customer_name ||
-    !body.customer_phone ||
     !body.pickup_address ||
     !body.drop_address ||
     typeof body.pickup_lat !== "number" ||
@@ -58,7 +56,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         error:
-          "customer_name, customer_phone, pickup_address/lat/lng, and drop_address/lat/lng are required",
+          "pickup_address/lat/lng and drop_address/lat/lng are required",
       },
       { status: 400 }
     );
@@ -66,8 +64,12 @@ export async function POST(request: Request) {
 
   const db = await getDb();
   const { ride, notifiedDrivers } = await createAndBroadcastRide(db, {
-    customer_name: String(body.customer_name),
-    customer_phone: String(body.customer_phone),
+    customer_name:
+      typeof body.customer_name === "string" && body.customer_name.trim()
+        ? body.customer_name.trim()
+        : "Customer",
+    customer_phone:
+      typeof body.customer_phone === "string" ? body.customer_phone.trim() : "",
     pickup_address: String(body.pickup_address),
     pickup_lat: body.pickup_lat,
     pickup_lng: body.pickup_lng,
