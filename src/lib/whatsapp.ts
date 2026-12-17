@@ -195,8 +195,10 @@ export async function sendWinningDriverDetailsWhatsApp(
   const mapsLink = googleMapsPinLink(ride.pickup_lat, ride.pickup_lng);
   const body = [
     `✅ *Ride Confirmed! You got the booking.*`,
-    `👤 *Customer:* ${ride.customer_name}`,
-    `📞 *Call Customer:* +${ride.customer_phone}`,
+    `👤 *Customer:* ${ride.customer_name || "Customer"}`,
+    ...(ride.customer_phone
+      ? [`📞 *Call Customer:* +${ride.customer_phone}`]
+      : []),
     `📍 *Exact Pickup:* ${ride.pickup_address}`,
     `🗺️ *Pickup Pin:* ${mapsLink}`,
     `🏁 *Drop:* ${ride.drop_address}`,
@@ -211,9 +213,12 @@ export async function sendCustomerConfirmationWhatsApp(
   ride: RideWithDriver,
   driver: Driver
 ) {
+  if (!ride.customer_phone) {
+    return { sent: false, mocked: false, error: "No customer phone" };
+  }
   const body = [
     `🛺 *Quicker Auto Cabs — Auto Confirmed!*`,
-    `Namaste ${ride.customer_name}, your auto is on the way!`,
+    `Namaste ${ride.customer_name || "Customer"}, your auto is on the way!`,
     ``,
     `👨‍✈️ *Driver:* ${driver.name}`,
     `🔢 *Auto No:* ${driver.auto_number}`,
