@@ -1166,7 +1166,7 @@ export default function DriverPortalClient({
                         Customer
                       </p>
                       <p className="text-base font-extrabold text-slate-900">
-                        {activeRide.customer_name}
+                        {activeRide.customer_name || "Customer"}
                       </p>
                     </div>
                     {activeRide.customer_phone && (
@@ -1192,14 +1192,20 @@ export default function DriverPortalClient({
                   </div>
                 </div>
 
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  <a
-                    href={`tel:+${activeRide.customer_phone}`}
-                    className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-3 text-xs font-bold text-white hover:bg-emerald-700"
-                  >
-                    <Phone className="h-4 w-4" />
-                    Call Customer
-                  </a>
+                <div
+                  className={`mt-3 grid gap-2 ${
+                    activeRide.customer_phone ? "grid-cols-2" : "grid-cols-1"
+                  }`}
+                >
+                  {activeRide.customer_phone && (
+                    <a
+                      href={`tel:+${activeRide.customer_phone}`}
+                      className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-3 text-xs font-bold text-white hover:bg-emerald-700"
+                    >
+                      <Phone className="h-4 w-4" />
+                      Call Customer
+                    </a>
+                  )}
                   <a
                     href={googleMapsPinLink(
                       activeRide.driver_arrived_at
