@@ -533,3 +533,27 @@ test("Fair rotation dispatch alerts 2nd nearby driver after 1st driver takes a r
     [ramesh.id]
   );
 });
+
+test("Booking ride without customer name or phone defaults cleanly", async () => {
+  const db = await setupFreshTestDb();
+  const ramesh = await db.getDriverByPhone("919845011101");
+  assert.ok(ramesh);
+
+  const { ride, notifiedDrivers } = await createAndBroadcastRide(db, {
+    pickup_address: "Kozhinjampara Bus Stand",
+    pickup_lat: 10.7402,
+    pickup_lng: 76.8346,
+    drop_address: "Athani Hospital",
+    drop_lat: 10.7458,
+    drop_lng: 76.8148,
+  });
+
+  assert.equal(ride.customer_name, "Customer");
+  assert.equal(ride.customer_phone, "");
+  assert.equal(notifiedDrivers.length, 1);
+
+  const accepted = await handleAcceptRide(db, ride.id, ramesh.id);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.ride?.customer_name, "Customer");
+  assert.equal(accepted.ride?.customer_phone, "");
+});
